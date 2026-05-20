@@ -1,0 +1,6 @@
+streamlit
+requests
+scipy
+reportlab
+pillow
+# Add any other deps your environment needs
