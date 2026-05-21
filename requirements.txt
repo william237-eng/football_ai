@@ -1,6 +1,6 @@
-streamlit
-requests
-scipy
-reportlab
-pillow
+streamlit>=1.57.0
+requests>=2.30.0
+scipy>=1.11.0
+reportlab>=4.0
+pillow>=9.5.0
 # Add any other deps your environment needs
