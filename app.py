@@ -1,5 +1,17 @@
 import streamlit as st
 import requests
+try:
+    import numpy as np
+except Exception:
+    np = None
+import logging
+import os
+import socket
+import json
+from pathlib import Path
+from urllib.parse import urlparse
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 from scipy.stats import poisson
 from datetime import datetime
 import functools
@@ -9,6 +21,8 @@ import unicodedata
 import io
 import math
 from typing import Optional
+import threading
+import time
 
 # PDF generation libs (optional)
 PDF_LIB_AVAILABLE = True
@@ -34,21 +48,588 @@ st.set_page_config(
     layout="centered"
 )
 
+# Simple in-memory API log for debugging
+if 'api_logs' not in st.session_state:
+    st.session_state['api_logs'] = []
+
+logger = logging.getLogger('football_ai')
+logger.setLevel(logging.DEBUG)
+
+def api_log(msg: str):
+    try:
+        st.session_state['api_logs'].append(f"{datetime.utcnow().isoformat()} - {msg}")
+    except Exception:
+        pass
+
+def check_dns(hostname: str) -> bool:
+    try:
+        ip = socket.gethostbyname(hostname)
+        api_log(f"DNS OK: {hostname} -> {ip}")
+        return True
+    except Exception as e:
+        api_log(f"DNS FAIL: {hostname} -> {e}")
+        return False
+
+
+def cache_write(name: str, data: dict):
+    try:
+        p = CACHE_DIR / f"{name}.json"
+        with p.open('w', encoding='utf8') as f:
+            json.dump(data, f)
+    except Exception:
+        pass
+
+
+def cache_read(name: str):
+    try:
+        p = CACHE_DIR / f"{name}.json"
+        if not p.exists():
+            return None
+        with p.open('r', encoding='utf8') as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def api_get(url: str, params: dict = None, headers: dict = None, timeout: int = None, verify: bool = True):
+    """Robust GET: DNS check, session with retries, timeout, verify, raise_for_status, JSON parse, cache fallback."""
+    timeout = timeout or REQUEST_TIMEOUT
+    # dynamic headers: allow session override for Football-Data API key
+    hdrs = (headers.copy() if headers else HEADERS.copy())
+    # use configured Football-Data key from code/env only (no UI override)
+    fd_key = FD_API_KEY or os.getenv('FOOTBALL_DATA_API_KEY')
+    if fd_key:
+        hdrs['X-Auth-Token'] = fd_key
+
+    # If this is a football-data.org call but we don't have a key, skip to avoid 403
+    try:
+        parsed_host = urlparse(url).hostname or ""
+    except Exception:
+        parsed_host = ""
+    if parsed_host and 'football-data.org' in parsed_host.lower():
+        fd_key_check = FD_API_KEY or os.getenv('FOOTBALL_DATA_API_KEY')
+        if not fd_key_check:
+            api_log('Football-Data API key missing; skipping football-data.org request to avoid 403')
+            return None
+
+    # DNS pre-check
+    try:
+        parsed = urlparse(url)
+        hostname = parsed.hostname
+    except Exception:
+        hostname = None
+
+    if hostname and not check_dns(hostname):
+        api_log(f"DNS resolution failed for {hostname}. Using offline cache if available.")
+        # try cache
+        c = cache_read('competitions')
+        if c:
+            api_log("Loaded competitions from cache")
+            return c
+        # else raise a ConnectionError to be handled by caller
+        raise requests.ConnectionError(f"DNS resolution failed for {hostname}")
+
+    api_log(f"REQUEST -> {url} params={params} headers_keys={list(hdrs.keys())} timeout={timeout} verify={verify}")
+    try:
+        resp = SESSION.get(url, headers=hdrs, params=params, timeout=timeout, verify=verify)
+        api_log(f"RESPONSE <- {url} status={resp.status_code}")
+        resp.raise_for_status()
+        try:
+            data = resp.json()
+            return data
+        except ValueError:
+            api_log(f"Invalid JSON from {url}")
+            return None
+    except requests.Timeout as te:
+        api_log(f"Timeout when calling {url}: {te}")
+        raise
+    except requests.ConnectionError as ce:
+        api_log(f"Connection error when calling {url}: {ce}")
+        raise
+    except requests.HTTPError as he:
+        api_log(f"HTTP error when calling {url}: {he}")
+        raise
+    except Exception as e:
+        api_log(f"Unexpected error when calling {url}: {e}")
+        raise
+
 # -----------------------------------
-# 🔑 API CONFIG (RAPIDAPI CORRECT)
+# 🔑 API CONFIG
 # -----------------------------------
 
-API_KEY = "83901cc6068048d7b248c680b67921c3"
+# Do NOT hardcode API keys. Prefer environment variables or Streamlit sidebar inputs.
+API_KEY = os.getenv("FOOTBALL_DATA_API_KEY")
 
+# default headers include User-Agent; auth header filled dynamically from session or env
 HEADERS = {
-    "X-Auth-Token": API_KEY
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) FootballPredictionAI/1.0",
 }
-REQUEST_TIMEOUT = 8  # seconds for each HTTP call
+
+REQUEST_TIMEOUT = int(os.getenv("FOOTBALL_REQUEST_TIMEOUT", "20"))  # seconds for each HTTP call
 
 # football-data.org config
 FD_API_KEY = API_KEY
-FD_HEADERS = {"X-Auth-Token": FD_API_KEY}
-FD_BASE = "https://api.football-data.org/v4"
+FD_HEADERS = {"X-Auth-Token": FD_API_KEY, "User-Agent": HEADERS.get("User-Agent")}
+FD_BASE = os.getenv("FOOTBALL_DATA_BASE", "https://api.football-data.org/v4")
+# Allow local keys file for deployment convenience (local_keys.py)
+try:
+    import local_keys
+    if getattr(local_keys, 'SPORTMONKS_KEY', None):
+        SPORTMONKS_KEY = local_keys.SPORTMONKS_KEY
+    if getattr(local_keys, 'FOOTBALL_DATA_API_KEY', None):
+        FD_API_KEY = local_keys.FOOTBALL_DATA_API_KEY
+        FD_HEADERS['X-Auth-Token'] = FD_API_KEY
+except Exception:
+    pass
+
+# API-FOOTBALL fallback config (optional)
+API_FOOTBALL_KEY = os.getenv("API_FOOTBALL_KEY")
+API_FOOTBALL_BASE = os.getenv("API_FOOTBALL_BASE", "https://api-football-v1.p.rapidapi.com/v3")
+
+# cache directory for offline mode
+CACHE_DIR = Path.cwd() / ".cache"
+CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+# Create a requests Session with retries
+SESSION = requests.Session()
+retries = Retry(total=3, backoff_factor=1, status_forcelist=(429, 500, 502, 503, 504), allowed_methods=frozenset(['GET','POST','PUT']))
+adapter = HTTPAdapter(max_retries=retries)
+SESSION.mount('https://', adapter)
+SESSION.mount('http://', adapter)
+
+# --- SportMonks integration (primary data source) ---
+if 'SPORTMONKS_KEY' not in globals():
+    SPORTMONKS_KEY = None
+# Prefer Streamlit secrets, then environment variable. Do NOT hardcode keys here.
+try:
+    # Streamlit secrets (if configured)
+    if hasattr(st, 'secrets') and st.secrets.get('SPORTMONKS_API_KEY'):
+        SPORTMONKS_KEY = st.secrets.get('SPORTMONKS_API_KEY')
+except Exception:
+    pass
+if not SPORTMONKS_KEY:
+    SPORTMONKS_KEY = os.getenv('SPORTMONKS_API_KEY')
+
+if not SPORTMONKS_KEY:
+    api_log('WARNING: SPORTMONKS_API_KEY not set. SportMonks disabled; football-data.org will be used as primary if available.')
+# Default to SportMonks v3 football base; allow overrides via SPORTMONKS_BASE env var.
+# Official new base format per v3: https://api.sportmonks.com/v3/football
+SPORTMONKS_BASE = os.getenv('SPORTMONKS_BASE', 'https://api.sportmonks.com/v3/football')
+
+# Optional: list of alternate bases to try if an endpoint is unavailable or returns deprecation/403.
+alts_env = os.getenv('SPORTMONKS_ALTERNATE_BASES')
+if alts_env:
+    SPORTMONKS_ALTERNATES = [b.strip() for b in alts_env.split(',') if b.strip()]
+else:
+    SPORTMONKS_ALTERNATES = [
+        'https://api.sportmonks.com/v3/football',
+        'https://api.sportmonks.com/v3',
+        'https://soccer.sportmonks.com/api/v3',
+    ]
+
+def sportmonks_get(path: str, params: dict = None, timeout: int = None):
+    """Call SportMonks API (simple wrapper). Returns JSON or None on failure."""
+    global SPORTMONKS_BASE
+    timeout = timeout or REQUEST_TIMEOUT
+    # use configured key from code/env only (no UI override)
+    key = SPORTMONKS_KEY or os.getenv('SPORTMONKS_API_KEY')
+    if not key:
+        api_log('SportMonks key missing; skipping SportMonks request')
+        return None
+    params = params.copy() if params else {}
+    # SportMonks expects api_token as query param
+    params.setdefault('api_token', key)
+    # build request URL from configured base
+    url = f"{SPORTMONKS_BASE.rstrip('/')}/{path.lstrip('/')}"
+    api_log(f"SportMonks REQUEST -> {url} params_keys={list(params.keys())}")
+    # DNS check
+    try:
+        parsed = urlparse(url)
+        if parsed.hostname and not check_dns(parsed.hostname):
+            api_log(f"SportMonks DNS fail for {parsed.hostname}")
+            return None
+    except Exception:
+        pass
+    try:
+        resp = SESSION.get(url, params=params, timeout=timeout, headers={'User-Agent': HEADERS.get('User-Agent')}, verify=True)
+        api_log(f"SportMonks RESPONSE <- {url} status={getattr(resp,'status_code',None)}")
+        if resp.status_code == 200:
+            try:
+                return resp.json()
+            except Exception:
+                return None
+
+        # If we get a 403 or 404 that looks like an endpoint change, try alternate base URLs
+        if resp.status_code in (403, 404):
+            body_text = ''
+            try:
+                body_text = str(resp.json())
+            except Exception:
+                try:
+                    body_text = resp.text or ''
+                except Exception:
+                    body_text = ''
+            if 'deprecated' in body_text.lower() or 'api 2' in body_text.lower() or 'does not exists' in body_text.lower() or resp.status_code == 404:
+                api_log('SportMonks endpoint issue detected; attempting alternate bases')
+                tried = set()
+                # ensure current base is first in candidates
+                candidates = [SPORTMONKS_BASE] + [b for b in SPORTMONKS_ALTERNATES if b != SPORTMONKS_BASE]
+                for b in candidates:
+                    if not b:
+                        continue
+                    if b in tried:
+                        continue
+                    tried.add(b)
+                    try:
+                        new_url = f"{b.rstrip('/')}/{path.lstrip('/')}"
+                        api_log(f"Retrying SportMonks with base {b}: {new_url}")
+                        r2 = SESSION.get(new_url, params=params, timeout=timeout, headers={'User-Agent': HEADERS.get('User-Agent')}, verify=True)
+                        api_log(f"Retry RESPONSE <- {new_url} status={getattr(r2,'status_code',None)}")
+                        if r2.status_code == 200:
+                            try:
+                                SPORTMONKS_BASE = b
+                            except Exception:
+                                pass
+                            try:
+                                return r2.json()
+                            except Exception:
+                                return None
+                    except Exception:
+                        continue
+        return None
+    except requests.Timeout as te:
+        api_log(f"SportMonks timeout when calling {url}: {te}")
+        return None
+    except requests.ConnectionError as ce:
+        api_log(f"SportMonks connection error when calling {url}: {ce}")
+        return None
+    except Exception as e:
+        api_log(f"SportMonks unexpected error when calling {url}: {e}")
+        return None
+
+
+def get_fixtures_sm(date_from: str = None, date_to: str = None, status: str = None, limit: int = 50):
+    """Fetch fixtures from SportMonks with optional date range and status."""
+    params = {}
+    if date_from:
+        params['from'] = date_from
+    if date_to:
+        params['to'] = date_to
+    if status:
+        params['status'] = status
+    params['include'] = 'localTeam,visitorTeam,league,venue,statistics'
+    data = sportmonks_get('/fixtures', params=params)
+    if not data:
+        return None
+    return data.get('data', [])[:limit]
+
+
+def get_live_fixtures_sm(limit: int = 50):
+    """Return live fixtures (status live) from SportMonks."""
+    # try recent live cache first
+    cached = _read_live_cache()
+    if cached:
+        try:
+            return cached[:limit]
+        except Exception:
+            return cached
+
+    data = get_fixtures_sm(status='live', limit=limit)
+    if data:
+        return data
+    # fallback to demo cache entries marked LIVE only if user allowed demo
+    if _allow_demo:
+        demo = cache_read('demo_matches')
+        if not demo:
+            try:
+                p = CACHE_DIR / 'demo_matches.json'
+                if p.exists():
+                    with p.open('r', encoding='utf8') as f:
+                        demo = json.load(f)
+            except Exception:
+                demo = None
+        if demo:
+            live_demo = [d for d in demo if str(d.get('status', '')).upper() == 'LIVE']
+            return live_demo[:limit]
+    return None
+
+
+def get_fixture_stats_sm(fixture_id: int):
+    """Return statistics for a fixture (possession, shots, corners, fouls, cards, xG if available)."""
+    data = sportmonks_get(f"/fixtures/{fixture_id}", params={'include': 'statistics,events'})
+    if not data:
+        return None
+    return data.get('data')
+
+
+def get_standings_sm(league_id: int):
+    """Return standings for a league/season (attempt common SportMonks endpoints)."""
+    data = sportmonks_get(f"/standings/season/{league_id}")
+    if not data:
+        return None
+    return data.get('data')
+
+
+def get_team_form_sm(team_id: int, limit: int = 5):
+    """Return recent results for a team using SportMonks fixtures endpoint."""
+    params = {'team_id': team_id, 'limit': limit}
+    data = sportmonks_get('/fixtures/team/' + str(team_id), params={'include': 'localTeam,visitorTeam', 'page': 1})
+    if not data:
+        return None
+    return data.get('data')[:limit]
+
+
+def get_h2h_sm(team_a: int, team_b: int, limit: int = 10):
+    """Return H2H fixtures between two teams using SportMonks (if endpoint available)."""
+    # SportMonks may not have a direct H2H endpoint; use fixtures with both teams filter
+    params = {'teams': f"{team_a},{team_b}", 'limit': limit, 'include': 'localTeam,visitorTeam'}
+    data = sportmonks_get('/fixtures', params=params)
+    if not data:
+        return None
+    # filter matches where teams faced each other
+    results = []
+    for f in data.get('data', []):
+        lt = f.get('localteam_id') or f.get('localTeam', {}).get('data', {}).get('id')
+        vt = f.get('visitorteam_id') or f.get('visitorTeam', {}).get('data', {}).get('id')
+        if lt and vt and ((lt == team_a and vt == team_b) or (lt == team_b and vt == team_a)):
+            results.append(f)
+    return results
+
+
+# -----------------------------
+# Provider adapters + normalization
+# -----------------------------
+class SportMonksProvider:
+    def __init__(self, base: str = None, key: str = None):
+        self.base = base or SPORTMONKS_BASE
+        self.key = key or SPORTMONKS_KEY
+
+    def _call(self, path: str, params: dict = None, timeout: int = None):
+        params = params.copy() if params else {}
+        if self.key:
+            params.setdefault('api_token', self.key)
+        return sportmonks_get(path, params=params, timeout=timeout)
+
+    def leagues(self, params: dict = None):
+        return self._call('/leagues', params=params)
+
+    def fixtures(self, params: dict = None):
+        return self._call('/fixtures', params=params)
+
+    def fixtures_by_date(self, date: str):
+        return self._call(f'/fixtures/date/{date}')
+
+    def livescores(self, params: dict = None):
+        return self._call('/livescores', params=params)
+
+    def livescores_inplay(self, params: dict = None):
+        return self._call('/livescores/inplay', params=params)
+
+    def fixture(self, fixture_id: int, include: str = None):
+        p = {}
+        if include:
+            p['include'] = include
+        return self._call(f'/fixtures/{fixture_id}', params=p)
+
+    def fixture_stats(self, fixture_id: int):
+        return self.fixture(fixture_id, include='statistics,events')
+
+    def head_to_head(self, team1: int, team2: int):
+        return self._call(f'/fixtures/head-to-head/{team1}/{team2}')
+
+    def teams(self, params: dict = None):
+        return self._call('/teams', params=params)
+
+    def team(self, team_id: int):
+        return self._call(f'/teams/{team_id}')
+
+    def standings(self, season_id: int):
+        return self._call(f'/standings/seasons/{season_id}')
+
+    def odds_pre_match(self, fixture_id: int):
+        return self._call(f'/odds/pre-match/fixtures/{fixture_id}')
+
+
+class FootballDataProvider:
+    def __init__(self, base: str = None, key: str = None):
+        self.base = base or FD_BASE
+        self.key = key or FD_API_KEY
+
+    def _call(self, path: str, params: dict = None, timeout: int = None):
+        url = f"{self.base.rstrip('/')}/{path.lstrip('/')}"
+        hdrs = {'User-Agent': HEADERS.get('User-Agent')}
+        if self.key:
+            hdrs['X-Auth-Token'] = self.key
+        return api_get(url, params=params, headers=hdrs, timeout=timeout)
+
+    def fixtures(self, params: dict = None):
+        return self._call('/matches', params=params)
+
+    def fixture(self, fixture_id: int):
+        return self._call(f'/matches/{fixture_id}')
+
+    def teams(self, params: dict = None):
+        return self._call('/teams', params=params)
+
+    def team(self, team_id: int):
+        return self._call(f'/teams/{team_id}')
+
+
+def _safe_get(d: dict, *keys, default=None):
+    for k in keys:
+        if not d:
+            continue
+        v = d.get(k)
+        if v is not None:
+            return v
+    return default
+
+
+def normalize_match_sm(raw: dict) -> dict:
+    if not raw:
+        return {}
+    # Support different SportMonks shapes: nested objects under localTeam/visitorTeam or flat keys
+    def team_info(side):
+        # side: 'local' or 'visitor'
+        if side == 'local':
+            tid = raw.get('localteam_id') or _safe_get(raw, 'localTeam', 'data', default={}).get('id')
+            tname = raw.get('localteam_name') or _safe_get(raw, 'localTeam', 'data', default={}).get('name')
+        else:
+            tid = raw.get('visitorteam_id') or _safe_get(raw, 'visitorTeam', 'data', default={}).get('id')
+            tname = raw.get('visitorteam_name') or _safe_get(raw, 'visitorTeam', 'data', default={}).get('name')
+        return tid, tname
+
+    home_id, home_name = team_info('local')
+    away_id, away_name = team_info('visitor')
+
+    # scores may be in 'scores' or 'scores' nested or 'scores' keys
+    home_score = _safe_get(raw, 'scores', default={}).get('localteam') or raw.get('localteam_score') or _safe_get(raw, 'scores', 'localteam')
+    away_score = _safe_get(raw, 'scores', default={}).get('visitorteam') or raw.get('visitorteam_score') or _safe_get(raw, 'scores', 'visitorteam')
+
+    return {
+        'id': raw.get('id'),
+        'provider': 'sportmonks',
+        'datetime': raw.get('starting_at') or raw.get('time') or raw.get('date') or raw.get('starting_at_timestamp'),
+        'status': raw.get('status') or raw.get('time_status') or raw.get('verdict'),
+        'home_team_id': home_id,
+        'away_team_id': away_id,
+        'home_team_name': home_name,
+        'away_team_name': away_name,
+        'home_score': home_score,
+        'away_score': away_score,
+        'league_id': raw.get('league_id') or _safe_get(raw, 'league', 'data', default={}).get('id'),
+        'venue_id': raw.get('venue_id') or _safe_get(raw, 'venue', 'data', default={}).get('id'),
+        'raw': raw,
+    }
+
+
+def normalize_team_sm(raw: dict) -> dict:
+    if not raw:
+        return {}
+    return {
+        'id': raw.get('id') or raw.get('team_id'),
+        'name': raw.get('name') or raw.get('common_name') or raw.get('short_code'),
+        'country': raw.get('country'),
+        'founded': raw.get('founded'),
+        'raw': raw,
+    }
+
+
+# Provider selection: prefer SportMonks if key present
+ACTIVE_PROVIDER = None
+try:
+    if SPORTMONKS_KEY:
+        ACTIVE_PROVIDER = SportMonksProvider()
+    else:
+        ACTIVE_PROVIDER = FootballDataProvider()
+except Exception:
+    ACTIVE_PROVIDER = FootballDataProvider()
+
+
+# Replace the earlier helpers to use provider and normalization
+def get_fixtures_sm(date_from: str = None, date_to: str = None, status: str = None, limit: int = 50):
+    params = {}
+    if date_from:
+        params['from'] = date_from
+    if date_to:
+        params['to'] = date_to
+    if status:
+        params['status'] = status
+    params.setdefault('include', 'participants,statistics,league,venue,events,lineups,odds')
+    try:
+        raw = ACTIVE_PROVIDER.fixtures(params=params)
+    except Exception:
+        raw = None
+    if not raw:
+        return None
+    items = raw.get('data', []) if isinstance(raw, dict) and 'data' in raw else raw
+    normalized = [normalize_match_sm(r) for r in items]
+    return normalized[:limit]
+
+
+def get_live_fixtures_sm(limit: int = 50):
+    cached = _read_live_cache()
+    if cached:
+        try:
+            return cached[:limit]
+        except Exception:
+            return cached
+    try:
+        raw = ACTIVE_PROVIDER.livescores()
+    except Exception:
+        raw = None
+    if not raw:
+        if _allow_demo:
+            demo = cache_read('demo_matches')
+            if demo:
+                live_demo = [d for d in demo if str(d.get('status', '')).upper() == 'LIVE']
+                return live_demo[:limit]
+        return None
+    items = raw.get('data', []) if isinstance(raw, dict) and 'data' in raw else raw
+    return [normalize_match_sm(r) for r in items][:limit]
+
+
+def get_fixture_stats_sm(fixture_id: int):
+    try:
+        raw = ACTIVE_PROVIDER.fixture_stats(fixture_id)
+    except Exception:
+        raw = None
+    if not raw:
+        return None
+    # return normalized container
+    return normalize_match_sm(raw.get('data') if isinstance(raw, dict) and 'data' in raw else raw)
+
+
+def get_standings_sm(league_id: int):
+    try:
+        raw = ACTIVE_PROVIDER.standings(league_id)
+    except Exception:
+        raw = None
+    if not raw:
+        return None
+    return raw.get('data', []) if isinstance(raw, dict) and 'data' in raw else raw
+
+
+def get_team_form_sm(team_id: int, limit: int = 5):
+    try:
+        raw = ACTIVE_PROVIDER.fixtures(params={'team_id': team_id, 'include': 'participants,statistics', 'limit': limit})
+    except Exception:
+        raw = None
+    if not raw:
+        return None
+    items = raw.get('data', []) if isinstance(raw, dict) and 'data' in raw else raw
+    return [normalize_match_sm(r) for r in items][:limit]
+
+
+def get_h2h_sm(team_a: int, team_b: int, limit: int = 10):
+    try:
+        raw = ACTIVE_PROVIDER.head_to_head(team_a, team_b)
+    except Exception:
+        raw = None
+    if not raw:
+        return None
+    items = raw.get('data', []) if isinstance(raw, dict) and 'data' in raw else raw
+    return [normalize_match_sm(r) for r in items][:limit]
 
 # -----------------------------------
 # TITLE
@@ -151,6 +732,39 @@ html, body, .stApp, .reportview-container, .main, .block-container {
 </div>
 """, unsafe_allow_html=True)
 
+# Premium header CSS tweak
+st.markdown("""
+<style>
+.premium-header{background:linear-gradient(90deg,#0ea5a4,#2563eb);padding:18px;border-radius:18px;color:white;margin-bottom:18px;text-align:center;box-shadow:0 16px 40px rgba(37,99,235,0.14);}
+.premium-title{font-size:22px;font-weight:800;letter-spacing:.02em}
+.premium-sub{font-size:13px;opacity:.95}
+@media (max-width:720px){.premium-title{font-size:18px}}
+</style>
+""", unsafe_allow_html=True)
+
+# Runtime settings: demo disabled (strict live-only mode)
+_allow_demo = False
+_auto_refresh = False
+try:
+    _refresh_interval = int(os.getenv('REFRESH_INTERVAL', '30'))
+except Exception:
+    _refresh_interval = 30
+
+# Decide whether remote APIs are enabled (at least one key from code/env/local_keys)
+_HAS_SM = bool(SPORTMONKS_KEY or os.getenv('SPORTMONKS_API_KEY'))
+_HAS_FD = bool(FD_API_KEY or os.getenv('FOOTBALL_DATA_API_KEY') or FD_API_KEY)
+
+# Ensure local_keys override (idempotent) so local file keys are always respected
+try:
+    import local_keys as _lk
+    SPORTMONKS_KEY = getattr(_lk, 'SPORTMONKS_KEY', SPORTMONKS_KEY)
+    FD_API_KEY = getattr(_lk, 'FOOTBALL_DATA_API_KEY', FD_API_KEY)
+    if FD_API_KEY:
+        FD_HEADERS['X-Auth-Token'] = FD_API_KEY
+except Exception:
+    pass
+
+
 # -----------------------------------
 # GET TEAM STATS
 # -----------------------------------
@@ -158,11 +772,50 @@ html, body, .stApp, .reportview-container, .main, .block-container {
 @st.cache_data(ttl=3600, show_spinner=False)
 def get_competitions_fd():
     """Return a list of competitions (dicts) filtered for leagues/cups."""
+    # Try SportMonks first (primary)
     try:
-        obj = requests.get(f"{FD_BASE}/competitions", headers=FD_HEADERS, timeout=REQUEST_TIMEOUT)
-        data = obj.json()
-    except RequestException:
-        return []
+        sm = get_competitions_sm()
+        if sm:
+            api_log("Using SportMonks competitions as primary source")
+            return sm
+    except Exception:
+        api_log("SportMonks competitions fetch failed; falling back to football-data.org")
+
+    data = None
+    try:
+        data = api_get(f"{FD_BASE}/competitions", timeout=REQUEST_TIMEOUT, verify=True)
+    except requests.HTTPError as he:
+        code = he.response.status_code if getattr(he, 'response', None) is not None else 'N/A'
+        msg = he.response.text[:500] if getattr(he, 'response', None) is not None else str(he)
+        api_log(f"HTTPError {code} when fetching competitions: {msg}")
+        st.error(f"Erreur API football-data.org ({code}): {msg}")
+        # continue to fallback
+    except requests.Timeout:
+        api_log("Timeout when fetching competitions")
+        st.error("Timeout lors de la récupération des compétitions depuis football-data.org")
+    except requests.ConnectionError as ce:
+        api_log(f"Connection error when fetching competitions: {ce}")
+        msg = str(ce)
+        if 'Failed to resolve' in msg or 'getaddrinfo failed' in msg:
+            st.error("Erreur réseau: impossible de résoudre le nom de domaine api.football-data.org (vérifiez DNS/proxy).")
+        else:
+            st.error("Connexion refusée pour football-data.org")
+    except Exception as e:
+        api_log(f"Failed to load competitions from football-data.org: {e}")
+        st.error("Erreur inattendue lors de l'appel API football-data.org")
+
+    # if we couldn't load via API, fallback to curated list
+    if not isinstance(data, dict) or not data.get('competitions'):
+        api_log("Using fallback competitions list")
+        comps = [
+            {"id": "PL", "name": "Premier League", "area": "England", "area_code": "GB"},
+            {"id": "PD", "name": "LaLiga", "area": "Spain", "area_code": "ES"},
+            {"id": "BL1", "name": "Bundesliga", "area": "Germany", "area_code": "DE"},
+            {"id": "SA", "name": "Serie A", "area": "Italy", "area_code": "IT"},
+            {"id": "FL1", "name": "Ligue 1", "area": "France", "area_code": "FR"},
+            {"id": "CL", "name": "Champions League", "area": "Europe", "area_code": "EU"},
+        ]
+        return comps
 
     comps = data.get("competitions") if isinstance(data, dict) else []
     result = []
@@ -196,23 +849,54 @@ def get_competitions_fd():
 
     # sort by area then name
     result = sorted(result, key=lambda x: (x.get("area") or "", x.get("name") or ""))
+    try:
+        cache_write('competitions', result)
+    except Exception:
+        pass
     return result
 
 
 @st.cache_data(ttl=1200, show_spinner=False)
 def get_teams_for_competition(comp_id):
+    # Try SportMonks first
     try:
-        obj = requests.get(f"{FD_BASE}/competitions/{comp_id}/teams", headers=FD_HEADERS, timeout=REQUEST_TIMEOUT)
-    except RequestException:
-        return []
-
-    if obj.status_code != 200:
-        # non-OK (403, 429, 404, etc.) -> no teams
-        return []
-
-    try:
-        data = obj.json()
+        # SportMonks teams endpoint (attempt common pattern)
+        sm_resp = sportmonks_get(f"/teams/league/{comp_id}")
+        if sm_resp and isinstance(sm_resp, dict) and sm_resp.get('data'):
+            teams_list = sm_resp.get('data')
+            result = []
+            for t in teams_list:
+                crest = t.get('logo') or t.get('image_path') or None
+                if isinstance(crest, str) and crest.startswith('http:'):
+                    crest = crest.replace('http:', 'https:')
+                result.append({'id': t.get('id'), 'name': t.get('name'), 'crestUrl': crest})
+            result = sorted(result, key=lambda x: (x.get('name') or ""))
+            return result
     except Exception:
+        api_log(f"SportMonks teams fetch failed for comp {comp_id}")
+
+    try:
+        data = api_get(f"{FD_BASE}/competitions/{comp_id}/teams", timeout=REQUEST_TIMEOUT, verify=True)
+    except requests.HTTPError as he:
+        code = he.response.status_code if getattr(he, 'response', None) is not None else 'N/A'
+        msg = he.response.text[:500] if getattr(he, 'response', None) is not None else str(he)
+        api_log(f"HTTPError {code} when fetching teams for {comp_id}: {msg}")
+        st.error(f"Erreur API football-data.org ({code}) lors du chargement des équipes")
+        return []
+    except requests.Timeout:
+        api_log(f"Timeout when fetching teams for {comp_id}")
+        st.error("Timeout lors du chargement des équipes")
+        return []
+    except requests.ConnectionError as ce:
+        api_log(f"Connection error when fetching teams for {comp_id}: {ce}")
+        msg = str(ce)
+        if 'Failed to resolve' in msg or 'getaddrinfo failed' in msg:
+            st.error("Erreur réseau: impossible de résoudre le nom de domaine api.football-data.org (vérifiez DNS/proxy).")
+        else:
+            st.error("Connexion refusée lors du chargement des équipes")
+        return []
+    except Exception as e:
+        api_log(f"Failed to load teams for competition {comp_id}: {e}")
         return []
 
     teams = data.get("teams", []) if isinstance(data, dict) else []
@@ -226,13 +910,22 @@ def get_teams_for_competition(comp_id):
             crest = crest.replace("http:", "https:")
         result.append({"id": t.get("id"), "name": t.get("name"), "crestUrl": crest})
     result = sorted(result, key=lambda x: (x.get("name") or ""))
+    try:
+        cache_write(f"teams_{comp_id}", result)
+    except Exception:
+        pass
     return result
 
 
 def get_team_stats_by_id(team_id: int, comp_id: int):
     """Compute attack/defense averages from finished matches for the given competition."""
     try:
-        obj = requests.get(f"{FD_BASE}/teams/{team_id}/matches?competitions={comp_id}&status=FINISHED", headers=FD_HEADERS, timeout=REQUEST_TIMEOUT)
+        hdrs = HEADERS.copy()
+        # use configured Football-Data key from code/env only
+        fd_key = FD_API_KEY or os.getenv('FOOTBALL_DATA_API_KEY')
+        if fd_key:
+            hdrs['X-Auth-Token'] = fd_key
+        obj = SESSION.get(f"{FD_BASE}/teams/{team_id}/matches?competitions={comp_id}&status=FINISHED", headers=hdrs, timeout=REQUEST_TIMEOUT)
         data = obj.json()
     except RequestException:
         return None
@@ -317,6 +1010,36 @@ def calculate_probabilities(home_attack, away_attack):
     return sorted_results[:3]
 
 
+def top_exact_scores_from_models(home_attack, away_attack, sim_results: dict = None, probs: dict = None, n: int = 5):
+    """Return top n exact scores combining Poisson probabilities and simulation results.
+
+    - `probs` expected as dict {(h,a): probability (0-1)} like from full_score_distribution
+    - `sim_results` expected as dict {(h,a): percent}
+    """
+    combined = {}
+    # use full distribution if provided
+    if probs:
+        for (h, a), p in probs.items():
+            combined[(h, a)] = combined.get((h, a), 0) + p * 100
+    # merge simulation results (already percent)
+    if sim_results:
+        for k, v in sim_results.items():
+            # sim_results keys may be tuples
+            if isinstance(k, tuple):
+                combined[k] = combined.get(k, 0) + v
+            else:
+                # fallback: key like '1-0'
+                parts = str(k).split('-')
+                if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                    kk = (int(parts[0]), int(parts[1]))
+                    combined[kk] = combined.get(kk, 0) + v
+
+    # normalize and sort
+    items = sorted(combined.items(), key=lambda x: x[1], reverse=True)
+    top = items[:n]
+    return [(f"{h}-{a}", score) for (h, a), score in top]
+
+
 def full_score_distribution(home_attack, away_attack, max_goals=6):
     """Return full score matrix and marginals as probabilities (not percent)."""
     probs = {}
@@ -348,18 +1071,41 @@ def compute_btts(probs):
     return btts * 100
 
 
-def simulate_match(home_attack, away_attack, sims=5000):
-    """Monte-Carlo simulate matches using Poisson sampling; returns empirical distributions."""
+def simulate_match(home_attack, away_attack, sims=5000, deterministic: bool = True, seed_str: str = None):
+    """Monte-Carlo simulate matches using Poisson sampling; returns empirical distributions.
+
+    If `deterministic` is True and numpy is available, use a seeded RNG to make results stable
+    for the same inputs (useful for UI consistency). `seed_str` can provide a custom seed.
+    """
     results = {}
     home_goals = []
     away_goals = []
-    for _ in range(sims):
-        h = poisson.rvs(home_attack)
-        a = poisson.rvs(away_attack)
-        key = (int(h), int(a))
-        results[key] = results.get(key, 0) + 1
-        home_goals.append(h)
-        away_goals.append(a)
+
+    # Deterministic path using numpy Generator if available
+    if deterministic and np is not None:
+        try:
+            base = seed_str or f"{home_attack}-{away_attack}"
+            seed_val = abs(hash(base)) % (2 ** 32)
+            rng = np.random.default_rng(seed_val)
+            home_samples = rng.poisson(lam=home_attack, size=sims)
+            away_samples = rng.poisson(lam=away_attack, size=sims)
+            for h, a in zip(home_samples, away_samples):
+                key = (int(h), int(a))
+                results[key] = results.get(key, 0) + 1
+                home_goals.append(h)
+                away_goals.append(a)
+        except Exception:
+            # fallback to non-deterministic path below
+            pass
+
+    if not results:
+        for _ in range(sims):
+            h = poisson.rvs(home_attack)
+            a = poisson.rvs(away_attack)
+            key = (int(h), int(a))
+            results[key] = results.get(key, 0) + 1
+            home_goals.append(h)
+            away_goals.append(a)
 
     # convert counts to percentages
     for k in list(results.keys()):
@@ -384,7 +1130,12 @@ def get_team_form(team_id, comp_id=None, last_n=5):
         params['competitions'] = comp_id
     params['status'] = 'FINISHED'
     try:
-        obj = requests.get(f"{FD_BASE}/teams/{team_id}/matches", headers=FD_HEADERS, params=params, timeout=REQUEST_TIMEOUT)
+        hdrs = HEADERS.copy()
+        # use configured Football-Data key from code/env only
+        fd_key = FD_API_KEY or os.getenv('FOOTBALL_DATA_API_KEY')
+        if fd_key:
+            hdrs['X-Auth-Token'] = fd_key
+        obj = SESSION.get(f"{FD_BASE}/teams/{team_id}/matches", headers=hdrs, params=params, timeout=REQUEST_TIMEOUT)
         data = obj.json()
     except RequestException:
         return None
@@ -428,7 +1179,12 @@ def get_team_stats_fd(team_name: str, competition_code: str):
 
     # get teams in competition
     try:
-        teams_obj = requests.get(f"{FD_BASE}/competitions/{competition_code}/teams", headers=FD_HEADERS, timeout=REQUEST_TIMEOUT)
+        hdrs = HEADERS.copy()
+        # use configured Football-Data key from code/env only
+        fd_key = FD_API_KEY or os.getenv('FOOTBALL_DATA_API_KEY')
+        if fd_key:
+            hdrs['X-Auth-Token'] = fd_key
+        teams_obj = SESSION.get(f"{FD_BASE}/competitions/{competition_code}/teams", headers=hdrs, timeout=REQUEST_TIMEOUT)
         teams_resp = teams_obj.json()
     except RequestException:
         return None
@@ -465,7 +1221,12 @@ def get_team_stats_fd(team_name: str, competition_code: str):
 
     # fetch finished matches for team in competition
     try:
-        matches_obj = requests.get(f"{FD_BASE}/teams/{team_id}/matches?competitions={competition_code}&status=FINISHED", headers=FD_HEADERS, timeout=REQUEST_TIMEOUT)
+        hdrs = HEADERS.copy()
+        # use configured Football-Data key from code/env only
+        fd_key = FD_API_KEY or os.getenv('FOOTBALL_DATA_API_KEY')
+        if fd_key:
+            hdrs['X-Auth-Token'] = fd_key
+        matches_obj = SESSION.get(f"{FD_BASE}/teams/{team_id}/matches?competitions={competition_code}&status=FINISHED", headers=hdrs, timeout=REQUEST_TIMEOUT)
         matches_resp = matches_obj.json()
     except RequestException:
         return None
@@ -568,7 +1329,12 @@ def get_team_stats_fd(team_name: str, competition_code: str):
 def get_head_to_head(comp_id, home_id, away_id):
     """Return head-to-head stats for two teams within a competition."""
     try:
-        obj = requests.get(f"{FD_BASE}/competitions/{comp_id}/matches?status=FINISHED", headers=FD_HEADERS, timeout=REQUEST_TIMEOUT)
+        hdrs = HEADERS.copy()
+        # use configured Football-Data key from code/env only
+        fd_key = FD_API_KEY or os.getenv('FOOTBALL_DATA_API_KEY')
+        if fd_key:
+            hdrs['X-Auth-Token'] = fd_key
+        obj = SESSION.get(f"{FD_BASE}/competitions/{comp_id}/matches?status=FINISHED", headers=hdrs, timeout=REQUEST_TIMEOUT)
         data = obj.json()
     except RequestException:
         return None
@@ -632,14 +1398,19 @@ def get_head_to_head(comp_id, home_id, away_id):
 
 def safe_get_json(url: str, params: dict = None):
     try:
-        response = requests.get(url, headers=FD_HEADERS, params=params, timeout=REQUEST_TIMEOUT)
-        if response.status_code == 200:
-            return response.json()
-    except RequestException:
+        return api_get(url, params=params, timeout=REQUEST_TIMEOUT, verify=True)
+    except requests.HTTPError as he:
+        api_log(f"HTTP error in safe_get_json for {url}: {he}")
         return None
-    except ValueError:
+    except requests.Timeout:
+        api_log(f"Timeout in safe_get_json for {url}")
         return None
-    return None
+    except requests.ConnectionError:
+        api_log(f"Connection error in safe_get_json for {url}")
+        return None
+    except Exception as e:
+        api_log(f"Unknown error in safe_get_json for {url}: {e}")
+        return None
 
 
 def parse_match_datetime(dt_str: str):
@@ -655,8 +1426,57 @@ def parse_match_datetime(dt_str: str):
 @st.cache_data(ttl=900, show_spinner=False)
 def get_matches_today(limit: int = 8):
     today = datetime.utcnow().date().isoformat()
-    data = safe_get_json(f"{FD_BASE}/matches", {"dateFrom": today, "dateTo": today})
-    if not data:
+    data = None
+    # Try SportMonks fixtures first
+    try:
+        sm = sportmonks_get('/fixtures', params={'from': today, 'to': today})
+        if sm and isinstance(sm, dict) and sm.get('data'):
+            raw_matches = sm.get('data')[:limit]
+        else:
+            raw_matches = []
+    except Exception:
+        raw_matches = []
+    if not raw_matches:
+        try:
+            data = safe_get_json(f"{FD_BASE}/matches", {"dateFrom": today, "dateTo": today})
+            raw_matches = data.get('matches', []) if isinstance(data, dict) else []
+        except Exception:
+            raw_matches = []
+    if not data or not raw_matches:
+        # try cached demo fallback only if user allowed
+        if _allow_demo:
+            demo = cache_read('demo_matches')
+            if not demo:
+                # attempt to read demo file directly
+                try:
+                    p = CACHE_DIR / 'demo_matches.json'
+                    if p.exists():
+                        with p.open('r', encoding='utf8') as f:
+                            demo = json.load(f)
+                except Exception:
+                    demo = None
+            if demo:
+                # normalize demo entries into same shape
+                demo_list = demo[:limit]
+                results = []
+                for match in demo_list:
+                    results.append({
+                        "home_id": match.get('home_id'),
+                        "away_id": match.get('away_id'),
+                        "home_name": match.get('home_name'),
+                        "away_name": match.get('away_name'),
+                        "home_logo": match.get('home_logo'),
+                        "away_logo": match.get('away_logo'),
+                        "competition_label": match.get('competition_label'),
+                        "competition_id": match.get('competition_id'),
+                        "competition_name": match.get('competition_name'),
+                        "competition_area": match.get('competition_area'),
+                        "competition_flag": match.get('competition_flag'),
+                        "status": match.get('status') or 'N/A',
+                        "utc_datetime": match.get('utc_datetime') or '',
+                        "venue": match.get('venue') or 'N/A',
+                    })
+                return results
         return []
 
     raw_matches = data.get("matches", []) if isinstance(data, dict) else []
@@ -795,6 +1615,143 @@ def analyze_match_advanced(home_attack, away_attack, home_form, away_form, h2h, 
     }
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def geomancy_prediction_engine(match_datetime: str, home_name: str, away_name: str):
+    """A playful deterministic 'geomancy' engine using letter numerology and date/time.
+
+    Returns a dict with mystic score, spiritually favored team, dominant energy and risk.
+    This is intentionally non-statistical and kept as a separate, premium feature.
+    """
+    import random
+
+    # normalize and simple letter->number mapping A=1..Z=26
+    def name_value(name: str):
+        s = ''.join(ch for ch in name.upper() if 'A' <= ch <= 'Z')
+        total = sum((ord(ch) - 64) for ch in s)
+        return total
+
+    hv = name_value(home_name)
+    av = name_value(away_name)
+
+    # date vibrations
+    try:
+        # match_datetime is like 'YYYY-MM-DD HH:MM UTC' or ISO
+        digits = [int(ch) for ch in match_datetime if ch.isdigit()]
+        date_seed = sum(digits)
+    except Exception:
+        date_seed = 7
+
+    seed = (hv + av + date_seed) % 997
+    rnd = random.Random(seed)
+
+    # figure index (1..16) like geomantic figures
+    figure = (hv * 3 + av * 2 + date_seed) % 16 + 1
+    energy_score = (hv % 9) * 11 + (av % 7) * 7 + (date_seed % 5) * 13
+    energy_norm = max(1, min(100, energy_score % 101))
+
+    # favored spiritually (lower numerical vibration may indicate calm favor)
+    favored = home_name if hv % 2 == 0 else away_name
+
+    # mystic score derived from simple modular math
+    mystic_home = (hv % 4) + (date_seed % 3) + rnd.randint(0, 2)
+    mystic_away = (av % 4) + (date_seed % 3) + rnd.randint(0, 2)
+
+    mystic_score = f"{mystic_home}-{mystic_away}"
+
+    # risk level (lower energy_norm -> calmer -> lower risk)
+    if energy_norm >= 75:
+        risk = 'High'
+    elif energy_norm >= 45:
+        risk = 'Medium'
+    else:
+        risk = 'Low'
+
+    # confidence is intentionally lower than stats
+    confidence = max(5, min(85, int(50 + (hv - av) % 11 - (energy_norm // 20))))
+
+    return {
+        'mystic_score': mystic_score,
+        'favored': favored,
+        'energy': energy_norm,
+        'figure': figure,
+        'risk': risk,
+        'confidence': confidence,
+    }
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def fuse_predictions(stat_analysis: dict, geomancy: dict, weight_geomancy: float = 0.15):
+    """Fuse statistical and geomantic predictions into a final decision.
+
+    weight_geomancy is a small weight by default; stat_analysis dominates.
+    """
+    # stat_analysis contains 'confidence', 'home_win','away_win','draw','btts_prob','score_exact'
+    stat_conf = stat_analysis.get('confidence', 50)
+    geom_conf = geomancy.get('confidence', 30)
+
+    # normalize confidences
+    s_w = (100 - weight_geomancy * 100) * (stat_conf / 100.0)
+    g_w = weight_geomancy * 100 * (geom_conf / 100.0)
+    total = s_w + g_w if (s_w + g_w) > 0 else 1
+
+    # choose final 1X2 by weighted probabilities
+    home = stat_analysis.get('home_win', 0)
+    draw = stat_analysis.get('draw', 0)
+    away = stat_analysis.get('away_win', 0)
+
+    # apply small geom influence to nudge outcome
+    # if geomancy favors one team, nudge that side
+    favored = geomancy.get('favored')
+    nudge = 3 if favored and (favored == stat_analysis.get('home_name')) else -3
+
+    home_adj = home + (g_w / total) * (5 if favored == stat_analysis.get('home_name') else 0)
+    away_adj = away + (g_w / total) * (5 if favored == stat_analysis.get('away_name') else 0)
+
+    # final outcome
+    final_probs = {'home': home_adj, 'draw': draw, 'away': away_adj}
+    final_outcome = max(final_probs, key=final_probs.get)
+
+    # final score: prefer statistical exact but blend mystic digits
+    stat_score = stat_analysis.get('score_exact', (1, 1))
+    try:
+        sh, sa = stat_score
+    except Exception:
+        # if it's string like '1-0'
+        try:
+            parts = str(stat_score).split('-')
+            sh, sa = int(parts[0]), int(parts[1])
+        except Exception:
+            sh, sa = 1, 1
+
+    mparts = geomancy.get('mystic_score', '1-1').split('-')
+    gh, ga = int(mparts[0]) if mparts and mparts[0].isdigit() else 1, int(mparts[1]) if len(mparts) > 1 and mparts[1].isdigit() else 1
+
+    # blend scores with small influence
+    final_h = max(0, round((sh * (1 - weight_geomancy)) + (gh * weight_geomancy)))
+    final_a = max(0, round((sa * (1 - weight_geomancy)) + (ga * weight_geomancy)))
+
+    global_conf = min(99, max(10, int((s_w + g_w) / 2)))
+
+    # scenario text
+    scenario = f"{final_h}-{final_a} ({final_outcome.upper()})"
+
+    # risk of bet: hinge on stat_analysis recommendation and geomancy risk
+    stat_risk = 100 - stat_conf
+    geom_risk = 100 if geomancy.get('risk') == 'High' else 50 if geomancy.get('risk') == 'Medium' else 20
+    bet_risk = int((stat_risk * 0.8 + geom_risk * 0.2) * (1 - (global_conf / 200)))
+
+    recommendation = 'STAKE' if global_conf >= 75 else 'CONSIDER' if global_conf >= 55 else 'AVOID'
+
+    return {
+        'final_score': f"{final_h}-{final_a}",
+        'final_outcome': final_outcome,
+        'global_confidence': global_conf,
+        'scenario': scenario,
+        'bet_risk': bet_risk,
+        'recommendation': recommendation,
+    }
+
+
 def build_top_predictions(matches):
     cards = []
     for match in matches:
@@ -817,6 +1774,31 @@ def build_top_predictions(matches):
             continue
     cards = sorted(cards, key=lambda x: x['score_value'], reverse=True)
     return cards[:5]
+
+
+def check_api_connectivity():
+    """Return a dict with connectivity status for football-data and optional API-Football."""
+    res = {"dns_ok": False, "fd_ok": False, "fd_status": None, "fallback_available": False}
+    try:
+        parsed = urlparse(FD_BASE)
+        host = parsed.hostname
+        res['dns_ok'] = check_dns(host) if host else False
+        if res['dns_ok']:
+            try:
+                hdrs = HEADERS.copy()
+                # use configured Football-Data key from code/env only
+                fd_key = FD_API_KEY or os.getenv('FOOTBALL_DATA_API_KEY')
+                if fd_key:
+                    hdrs['X-Auth-Token'] = fd_key
+                r = SESSION.get(f"{FD_BASE}/competitions", headers=hdrs, timeout=REQUEST_TIMEOUT, verify=True)
+                res['fd_status'] = r.status_code
+                res['fd_ok'] = r.status_code == 200
+            except Exception as e:
+                api_log(f"Connectivity check call failed: {e}")
+    except Exception:
+        pass
+    res['fallback_available'] = bool(API_FOOTBALL_KEY)
+    return res
 
 
 def build_recommendation_badge(reco):
@@ -872,6 +1854,93 @@ def generate_export_icon(size: int = 64, color: str = "#2563eb") -> Optional[byt
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return buf.getvalue()
+
+
+# --- Simple skeleton CSS for shimmer loading ---
+SKELETON_CSS = '''
+<style>
+.skeleton-row{display:flex;gap:12px;flex-wrap:wrap}
+.skeleton-card{width:100%;max-width:600px;background:linear-gradient(90deg,#f3f4f6 25%, #e6e7e9 37%, #f3f4f6 63%);background-size:400% 100%;animation:shimmer 1.2s linear infinite;border-radius:8px;padding:12px;margin-bottom:8px}
+.skeleton-line{height:12px;background:#e2e8f0;border-radius:6px;margin-bottom:8px;width:80%}
+.skeleton-line.short{width:40%}
+@keyframes shimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}
+</style>
+'''
+
+
+# Background live updater controls and cache helpers
+_LIVE_UPDATER_LOCK = threading.Lock()
+_LIVE_UPDATER_THREAD = None
+_LIVE_LAST_RUN = None
+
+def _write_live_cache(data):
+    try:
+        p = CACHE_DIR / 'live_cache.json'
+        with p.open('w', encoding='utf8') as f:
+            json.dump({'fetched_at': datetime.utcnow().isoformat(), 'data': data}, f)
+    except Exception as e:
+        api_log(f"Failed to write live cache: {e}")
+
+def _read_live_cache(max_age_seconds=300):
+    try:
+        p = CACHE_DIR / 'live_cache.json'
+        if not p.exists():
+            return None
+        with p.open('r', encoding='utf8') as f:
+            obj = json.load(f)
+        return obj.get('data')
+    except Exception:
+        return None
+
+def _fetch_live_and_cache():
+    """Attempt to fetch live fixtures from SportMonks or Football-Data and cache them."""
+    try:
+        live = None
+        # Prefer SportMonks when available
+        # use configured SportMonks key from code/env only (no UI override)
+        sm_key = SPORTMONKS_KEY or os.getenv('SPORTMONKS_API_KEY')
+        if sm_key:
+            try:
+                lm = get_fixtures_sm(status='live', limit=200)
+                if lm:
+                    live = lm
+            except Exception:
+                live = None
+        # Fallback to football-data
+        if not live:
+            try:
+                data_live = safe_get_json(f"{FD_BASE}/matches", {"status": "LIVE"})
+                if isinstance(data_live, dict):
+                    live = data_live.get('matches', [])
+            except Exception:
+                live = None
+        if live:
+            _write_live_cache(live)
+            return live
+    except Exception as e:
+        api_log(f"Live fetch error: {e}")
+    return None
+
+def start_live_updater(interval_sec: int = 30):
+    """Start a daemon thread that periodically fetches live data into cache."""
+    global _LIVE_UPDATER_THREAD, _LIVE_LAST_RUN
+    if _LIVE_UPDATER_THREAD and _LIVE_UPDATER_THREAD.is_alive():
+        return
+
+    def _runner():
+        while True:
+            try:
+                with _LIVE_UPDATER_LOCK:
+                    _fetch_live_and_cache()
+                    _LIVE_LAST_RUN = datetime.utcnow()
+            except Exception as e:
+                api_log(f"Live updater loop error: {e}")
+            time.sleep(max(10, int(interval_sec)))
+
+    t = threading.Thread(target=_runner, daemon=True)
+    _LIVE_UPDATER_THREAD = t
+    t.start()
+
 
 
 def get_export_svg_data_uri(size: int = 56, color: str = "#2563eb") -> str:
@@ -1004,6 +2073,11 @@ for comp in competitions:
     comp_display_list.append(display)
     comp_map[display] = comp
 comp_display_list = sorted(comp_display_list)
+# Insert a default placeholder at top for better UX
+default_placeholder = "🏆 Sélectionnez une compétition"
+if default_placeholder not in comp_display_list:
+    comp_display_list.insert(0, default_placeholder)
+    comp_map[default_placeholder] = {}
 
 matches_today = get_matches_today(limit=8)
 if matches_today:
@@ -1027,6 +2101,140 @@ if matches_today:
                 st.experimental_rerun()
     st.markdown("</div>", unsafe_allow_html=True)
 
+    # --- LIVE MATCHES SECTION (appears before predictions) ---
+    live_matches = []
+    try:
+        # try SportMonks live first
+        lm = get_live_fixtures_sm(limit=8)
+        if lm:
+            live_matches = lm
+    except Exception:
+        live_matches = []
+
+    # fallback to football-data.org live matches
+    if not live_matches:
+        try:
+            data_live = safe_get_json(f"{FD_BASE}/matches", {"status": "LIVE"})
+            if isinstance(data_live, dict):
+                raw_live = data_live.get('matches', [])
+                live_matches = raw_live[:8]
+        except Exception:
+            live_matches = []
+
+    if live_matches:
+        st.markdown("<div class='glass-card'>", unsafe_allow_html=True)
+        st.markdown("<div class='analysis-header'><div><div class='title' style='color:#ef4444'>🔴 LIVE MATCHES</div><div class='subtitle'>Suivez les rencontres en direct et leurs événements clés.</div></div></div>", unsafe_allow_html=True)
+        # Auto-refresh controls for live data
+        try:
+            auto_refresh = st.checkbox('Auto-refresh LIVE (safe polling)', value=True, key='live_auto_refresh')
+            interval = st.slider('Refresh interval (seconds)', min_value=15, max_value=300, value=30, step=5, key='live_refresh_interval')
+        except Exception:
+            auto_refresh = True
+            interval = 30
+        if auto_refresh:
+            try:
+                start_live_updater(interval_sec=interval)
+            except Exception:
+                pass
+        # show last update
+        try:
+            if _LIVE_LAST_RUN:
+                st.markdown(f"<div style='font-size:12px;color:#64748b'>Dernière mise à jour: {_LIVE_LAST_RUN.strftime('%H:%M:%S UTC')}</div>", unsafe_allow_html=True)
+        except Exception:
+            pass
+        for i, lm in enumerate(live_matches):
+            # normalize fields for sportmonks vs football-data
+            try:
+                if isinstance(lm, dict) and lm.get('score') is None and lm.get('time') is None and lm.get('fixture_id'):
+                    # sportmonks structure
+                    home_name = lm.get('localTeam', {}).get('data', {}).get('name') if lm.get('localTeam') else lm.get('localteam', {}).get('name')
+                    away_name = lm.get('visitorTeam', {}).get('data', {}).get('name') if lm.get('visitorTeam') else lm.get('visitorteam', {}).get('name')
+                    status = lm.get('status') or 'LIVE'
+                    minute = lm.get('time', {}).get('minute') if lm.get('time') else ''
+                    score_home = lm.get('scores', {}).get('localteam_score') if lm.get('scores') else lm.get('score', {}).get('fullTime', {}).get('home')
+                    score_away = lm.get('scores', {}).get('visitorteam_score') if lm.get('scores') else lm.get('score', {}).get('fullTime', {}).get('away')
+                    comp = lm.get('league', {}).get('data', {}).get('name') if lm.get('league') else lm.get('competition', {}).get('name')
+                else:
+                    # football-data structure
+                    home_name = lm.get('homeTeam', {}).get('name') or lm.get('home_name')
+                    away_name = lm.get('awayTeam', {}).get('name') or lm.get('away_name')
+                    status = lm.get('status') or 'LIVE'
+                    minute = lm.get('minute') or ''
+                    score_home = lm.get('score', {}).get('fullTime', {}).get('home')
+                    score_away = lm.get('score', {}).get('fullTime', {}).get('away')
+                    comp = lm.get('competition', {}).get('name') or lm.get('competition_name')
+            except Exception:
+                continue
+
+            badge = '<span class="card-badge pill-red">LIVE</span>'
+            st.markdown(f"<div class='match-card' style='border-left:4px solid #ef4444'><div style='display:flex;justify-content:space-between;align-items:center'><div><strong>{home_name}</strong> vs <strong>{away_name}</strong><br><span style='font-size:12px;color:#64748b'>{comp} · {status} {minute}</span></div><div style='text-align:right'>{badge}<br><div style='font-size:20px;font-weight:800'>{score_home or 0}-{score_away or 0}</div></div></div></div>", unsafe_allow_html=True)
+        st.markdown("</div>", unsafe_allow_html=True)
+        # inject JS auto-refresh if user enabled sidebar auto-refresh (non-blocking)
+        try:
+            if st.session_state.get('auto_refresh'):
+                interval_js = max(15, int(st.session_state.get('refresh_interval', 30)))
+                st.markdown(f"<script>setTimeout(()=>location.reload(), {interval_js * 1000});</script>", unsafe_allow_html=True)
+        except Exception:
+            pass
+
+    # --- POPULAR MATCHES SECTION ---
+    popular_leagues = ['Premier League', 'La Liga', 'Serie A', 'Bundesliga', 'Ligue 1']
+    st.markdown(SKELETON_CSS, unsafe_allow_html=True)
+    popular_matches = []
+    try:
+        # attempt SportMonks fetch for today's fixtures and filter by league name
+        today = datetime.utcnow().date().isoformat()
+        for league in popular_leagues:
+            try:
+                res = get_fixtures_sm(date_from=today, date_to=today, limit=50)
+                if res:
+                    # filter by league name if present in fixture
+                    for r in res:
+                        lname = (r.get('league', {}).get('data', {}).get('name') or r.get('competition', {}).get('name') or '').lower()
+                        if league.lower() in lname:
+                            popular_matches.append(r)
+                    # keep per-league cap
+                    popular_matches = popular_matches[:12]
+            except Exception:
+                continue
+    except Exception:
+        popular_matches = []
+
+    # FD fallback: search today's matches and filter by competition name
+    if not popular_matches:
+        try:
+            all_today = matches_today or get_matches_today(limit=40)
+            for m in all_today:
+                comp = (m.get('competition_label') or m.get('competition', {}).get('name') or '').lower()
+                for league in popular_leagues:
+                    if league.lower() in comp:
+                        popular_matches.append(m)
+                        break
+            popular_matches = popular_matches[:12]
+        except Exception:
+            popular_matches = []
+
+    if not popular_matches:
+        # show skeleton placeholders when no data (or still loading)
+        st.markdown("<div class='glass-card'>", unsafe_allow_html=True)
+        st.markdown("<div class='analysis-header'><div><div class='title'>⭐ MATCHS POPULAIRES DU JOUR</div><div class='subtitle'>Les rencontres des championnats les plus suivis.</div></div></div>", unsafe_allow_html=True)
+        st.markdown("<div class='skeleton-row'>" + "".join(["<div class='skeleton-card'><div class='skeleton-line'></div><div class='skeleton-line short'></div></div>" for _ in range(4)]) + "</div>", unsafe_allow_html=True)
+        st.markdown("</div>", unsafe_allow_html=True)
+    else:
+        st.markdown("<div class='glass-card'>", unsafe_allow_html=True)
+        st.markdown("<div class='analysis-header'><div><div class='title'>⭐ MATCHS POPULAIRES DU JOUR</div><div class='subtitle'>Les rencontres des championnats les plus suivis.</div></div></div>", unsafe_allow_html=True)
+        for i, pm in enumerate(popular_matches):
+            # reuse match display layout from matches_today
+            try:
+                home = pm.get('home_name') or (pm.get('localTeam') or {}).get('data', {}).get('name')
+                away = pm.get('away_name') or (pm.get('visitorTeam') or {}).get('data', {}).get('name')
+                comp = pm.get('competition_label') or pm.get('league', {}).get('data', {}).get('name') or pm.get('competition', {}).get('name')
+                utc = pm.get('utc_datetime') or pm.get('time', {}).get('starting_at') if pm.get('time') else pm.get('date')
+            except Exception:
+                continue
+            st.markdown(f"<div class='match-card'><div class='card-badge'>🏆 {comp}</div><div style='display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap'><div><strong>{home}</strong><br><span style='font-size:12px;color:#475569'>{utc}</span></div><div style='text-align:center'><strong style='font-size:18px'>VS</strong></div><div style='text-align:right'><strong>{away}</strong></div></div></div>", unsafe_allow_html=True)
+        st.markdown("</div>", unsafe_allow_html=True)
+
     top_cards = build_top_predictions(matches_today)
     if top_cards:
         st.markdown("<div class='glass-card'>", unsafe_allow_html=True)
@@ -1049,6 +2257,56 @@ if matches_today:
                 </div>
             </div>''', unsafe_allow_html=True)
         st.markdown("</div>", unsafe_allow_html=True)
+    # --- LIVE MATCHES SECTION (appears before predictions) ---
+    live_matches = []
+    try:
+        # try SportMonks live first
+        lm = get_live_fixtures_sm(limit=8)
+        if lm:
+            live_matches = lm
+    except Exception:
+        live_matches = []
+
+    # fallback to football-data.org live matches
+    if not live_matches:
+        try:
+            data_live = safe_get_json(f"{FD_BASE}/matches", {"status": "LIVE"})
+            if isinstance(data_live, dict):
+                raw_live = data_live.get('matches', [])
+                live_matches = raw_live[:8]
+        except Exception:
+            live_matches = []
+
+    if live_matches:
+        st.markdown("<div class='glass-card'>", unsafe_allow_html=True)
+        st.markdown("<div class='analysis-header'><div><div class='title' style='color:#ef4444'>🔴 LIVE MATCHES</div><div class='subtitle'>Suivez les rencontres en direct et leurs événements clés.</div></div></div>", unsafe_allow_html=True)
+        for i, lm in enumerate(live_matches):
+            # normalize fields for sportmonks vs football-data
+            try:
+                if isinstance(lm, dict) and lm.get('score') is None and lm.get('time') is None and lm.get('fixture_id'):
+                    # sportmonks structure
+                    home_name = lm.get('localTeam', {}).get('data', {}).get('name') if lm.get('localTeam') else lm.get('localteam', {}).get('name')
+                    away_name = lm.get('visitorTeam', {}).get('data', {}).get('name') if lm.get('visitorTeam') else lm.get('visitorteam', {}).get('name')
+                    status = lm.get('status') or 'LIVE'
+                    minute = lm.get('time', {}).get('minute') if lm.get('time') else ''
+                    score_home = lm.get('scores', {}).get('localteam_score') if lm.get('scores') else lm.get('score', {}).get('fullTime', {}).get('home')
+                    score_away = lm.get('scores', {}).get('visitorteam_score') if lm.get('scores') else lm.get('score', {}).get('fullTime', {}).get('away')
+                    comp = lm.get('league', {}).get('data', {}).get('name') if lm.get('league') else lm.get('competition', {}).get('name')
+                else:
+                    # football-data structure
+                    home_name = lm.get('homeTeam', {}).get('name') or lm.get('home_name')
+                    away_name = lm.get('awayTeam', {}).get('name') or lm.get('away_name')
+                    status = lm.get('status') or 'LIVE'
+                    minute = lm.get('minute') or ''
+                    score_home = lm.get('score', {}).get('fullTime', {}).get('home')
+                    score_away = lm.get('score', {}).get('fullTime', {}).get('away')
+                    comp = lm.get('competition', {}).get('name') or lm.get('competition_name')
+            except Exception:
+                continue
+
+            badge = '<span class="card-badge pill-red">LIVE</span>'
+            st.markdown(f"<div class='match-card' style='border-left:4px solid #ef4444'><div style='display:flex;justify-content:space-between;align-items:center'><div><strong>{home_name}</strong> vs <strong>{away_name}</strong><br><span style='font-size:12px;color:#64748b'>{comp} · {status} {minute}</span></div><div style='text-align:right'>{badge}<br><div style='font-size:20px;font-weight:800'>{score_home or 0}-{score_away or 0}</div></div></div></div>", unsafe_allow_html=True)
+        st.markdown("</div>", unsafe_allow_html=True)
 else:
     st.info("Aucun match du jour trouvé ou l'API ne renvoie pas de données aujourd'hui.")
 
@@ -1056,14 +2314,15 @@ if not comp_display_list:
     st.error("Impossible de récupérer la liste des compétitions depuis l'API. Vérifiez votre clé et connexion.")
     comp_display_list = []
 
+# Note: API logs sidebar removed for production UI (no key prompts shown).
+
 if "home_comp_choice" not in st.session_state:
     st.session_state["home_comp_choice"] = comp_display_list[0] if comp_display_list else ""
 if "away_comp_choice" not in st.session_state:
     st.session_state["away_comp_choice"] = comp_display_list[1] if len(comp_display_list) > 1 else st.session_state.get("home_comp_choice", "")
 
 with st.container():
-    st.markdown("<div class='glass-card'>", unsafe_allow_html=True)
-    st.markdown("<div style='display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:20px'><div><div class='title'>⚽ FOOTBALL MATCH ANALYSIS</div><div class='subtitle'>Analyse multi-compétitions | Clubs & sélections nationales</div></div></div>", unsafe_allow_html=True)
+    st.markdown(f"<div class='premium-header'><div class='premium-title'>⚽ FOOTBALL MATCH ANALYSIS</div><div class='premium-sub'>Analyse multi-compétitions | Clubs & sélections nationales</div></div>", unsafe_allow_html=True)
     col_home, col_vs, col_away = st.columns([4, 1, 4], gap="large")
 
     with col_home:
@@ -1082,7 +2341,7 @@ with st.container():
         home_team_crest_map = {t.get("name"): t.get("crestUrl") for t in home_teams}
 
         st.markdown("<div class='team-card'>", unsafe_allow_html=True)
-        st.markdown(f"<div class='team-header'><div><div class='team-title'>ÉQUIPE DOMICILE</div><div class='team-subtitle'>Compétition indépendante</div></div><span class='badge-pill'>🏆 {home_comp.get('name') or 'Sélectionnez une compétition'}</span></div>", unsafe_allow_html=True)
+        st.markdown(f"<div class='team-header'><div><div class='team-title'>ÉQUIPE DOMICILE</div><div class='team-subtitle'>Compétition indépendante</div></div><span class='badge-pill'>🏆 {home_comp.get('name') or default_placeholder}</span></div>", unsafe_allow_html=True)
         st.write(f"**Pays / zone :** {home_comp.get('area') or 'Monde'} {home_comp_flag}")
         if home_team_names:
             home_team = st.selectbox("⚽ Équipe domicile", home_team_names, index=home_team_names.index(st.session_state.get("home_team_choice")) if st.session_state.get("home_team_choice") in home_team_names else 0, key="home_team_choice")
@@ -1117,7 +2376,7 @@ with st.container():
         away_team_crest_map = {t.get("name"): t.get("crestUrl") for t in away_teams}
 
         st.markdown("<div class='team-card'>", unsafe_allow_html=True)
-        st.markdown(f"<div class='team-header'><div><div class='team-title'>ÉQUIPE EXTÉRIEURE</div><div class='team-subtitle'>Compétition indépendante</div></div><span class='badge-pill'>🏆 {away_comp.get('name') or 'Sélectionnez une compétition'}</span></div>", unsafe_allow_html=True)
+        st.markdown(f"<div class='team-header'><div><div class='team-title'>ÉQUIPE EXTÉRIEURE</div><div class='team-subtitle'>Compétition indépendante</div></div><span class='badge-pill'>🏆 {away_comp.get('name') or default_placeholder}</span></div>", unsafe_allow_html=True)
         st.write(f"**Pays / zone :** {away_comp.get('area') or 'Monde'} {away_comp_flag}")
         if away_team_names:
             away_team = st.selectbox("⚽ Équipe extérieure", away_team_names, index=away_team_names.index(st.session_state.get("away_team_choice")) if st.session_state.get("away_team_choice") in away_team_names else 0, key="away_team_choice")
@@ -1139,6 +2398,9 @@ with st.container():
 # -----------------------------------
 # BUTTON
 # -----------------------------------
+
+# Premium toggle (keeps legacy behavior intact)
+premium_mode = st.checkbox("Activer l'analyse Premium (Geomancie + Fusion)", value=False, key="premium_mode")
 
 if st.button("🔍 ANALYSER LE MATCH"):
 
@@ -1205,6 +2467,78 @@ if st.button("🔍 ANALYSER LE MATCH"):
             away_form = get_team_form(away_id, away_comp_id) if away_id else None
             analysis = analyze_match_advanced(home_attack, away_attack, home_form, away_form, h2h, home_stats, away_stats)
 
+            # --- Premium: Geomancy + Fusion (non-destructive, optional) ---
+            geom_res = None
+            fusion_res = None
+            match_dt = datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC")
+            if st.session_state.get('premium_mode'):
+                try:
+                    geom_res = geomancy_prediction_engine(match_dt, display_home, display_away)
+                except Exception:
+                    geom_res = None
+
+                try:
+                    stat_for_fuse = dict(analysis)
+                    stat_for_fuse['score_exact'] = analysis.get('score_exact')
+                    stat_for_fuse['home_name'] = display_home
+                    stat_for_fuse['away_name'] = display_away
+                    fusion_res = fuse_predictions(stat_for_fuse, geom_res or {}, weight_geomancy=0.15)
+                except Exception:
+                    fusion_res = None
+
+            # Render three modern cards: Statistical (existing), Geomancy (premium), Fusion (premium)
+            card_html = ""
+            # Statistical card (reuse analysis)
+            stat_score_display = analysis.get('score_exact')
+            local_pred_overunder = "Over 2.5" if thresholds[2.5] > 50 else "Under 2.5"
+            local_pred_btts = "Oui" if btts_prob > 50 else "Non"
+            stat_card = (
+                f"<div class='prediction-card' style='animation:pop .35s ease'>"
+                f"<div class='card-badge'>🤖 STATISTICAL</div>"
+                f"<div style='display:flex;justify-content:space-between;align-items:center'>"
+                f"<div><strong>{display_home} vs {display_away}</strong>"
+                f"<div style='color:#64748b;font-size:12px'>{home_comp.get('name')} · {match_dt}</div></div>"
+                f"<div style='text-align:right'><div style='font-weight:800'>{analysis['confidence']}%</div>"
+                f"<div style='font-size:12px;color:#64748b'>AI Confidence</div></div></div>"
+                f"<div class='stat-grid'>"
+                f"<div class='stat-item'><div class='stat-label'>Score exact probable</div><div class='stat-value'>{stat_score_display}</div></div>"
+                f"<div class='stat-item'><div class='stat-label'>Victoire probable</div><div class='stat-value'>{max(oneXtwo, key=oneXtwo.get).upper()} ({oneXtwo[max(oneXtwo, key=oneXtwo.get)]:.1f}%)</div></div>"
+                f"<div class='stat-item'><div class='stat-label'>Over/Under</div><div class='stat-value'>{local_pred_overunder}</div></div>"
+                f"<div class='stat-item'><div class='stat-label'>BTTS</div><div class='stat-value'>{local_pred_btts} ({btts_prob:.1f}%)</div></div>"
+                f"</div></div>"
+            )
+            card_html += stat_card
+
+            # Geomancy card
+            if geom_res:
+                geom_card = (
+                    f"<div class='prediction-card' style='animation:float .6s ease'>"
+                    f"<div class='card-badge' style='background:linear-gradient(90deg,#7c3aed,#06b6d4);color:white'>🔮 GEOMANCIE</div>"
+                    f"<div style='display:flex;justify-content:space-between;align-items:center'>"
+                    f"<div><strong>Mystic Score: {geom_res['mystic_score']}</strong>"
+                    f"<div style='color:#64748b;font-size:12px'>Figure: {geom_res['figure']} · Énergie: {geom_res['energy']}</div></div>"
+                    f"<div style='text-align:right'><div style='font-weight:800'>{geom_res['confidence']}%</div>"
+                    f"<div style='font-size:12px;color:#64748b'>Geomancy Confidence</div></div></div>"
+                    f"<div class='stat-grid'>"
+                    f"<div class='stat-item'><div class='stat-label'>Équipe favorisée</div><div class='stat-value'>{geom_res['favored']}</div></div>"
+                    f"<div class='stat-item'><div class='stat-label'>Énergie dominante</div><div class='stat-value'>{geom_res['energy']}</div></div>"
+                    f"<div class='stat-item'><div class='stat-label'>Niveau de risque</div><div class='stat-value'>{geom_res['risk']}</div></div>"
+                    f"<div class='stat-item'><div class='stat-label'>Figure géomantique</div><div class='stat-value'>#{geom_res['figure']}</div></div>"
+                    f"</div></div>"
+                )
+                card_html += geom_card
+
+            # Fusion card
+            if fusion_res:
+                fusion_card = f"<div class='prediction-card' style='animation:glow .45s ease'><div class='card-badge pill-green'>✨ FUSION</div><div style='display:flex;justify-content:space-between;align-items:center'><div><strong>Prediction Finale: {fusion_res['final_score']}</strong><div style='color:#64748b;font-size:12px'>{fusion_res['scenario']}</div></div><div style='text-align:right'><div style='font-weight:800'>{fusion_res['global_confidence']}%</div><div style='font-size:12px;color:#64748b'>Confiance Globale</div></div></div><div class='stat-grid'><div class='stat-item'><div class='stat-label'>Prédiction finale</div><div class='stat-value'>{fusion_res['final_outcome'].upper()}</div></div><div class='stat-item'><div class='stat-label'>Risque pari</div><div class='stat-value'>{fusion_res['bet_risk']}</div></div><div class='stat-item'><div class='stat-label'>Recommandation</div><div class='stat-value'>{fusion_res['recommendation']}</div></div><div class='stat-item'><div class='stat-label'>Score synthèse</div><div class='stat-value'>{fusion_res['final_score']}</div></div></div></div>"
+                card_html += fusion_card
+
+            # output cards in a responsive row
+            try:
+                st.markdown("<div class='glass-card'><div style='display:flex;gap:12px;flex-wrap:wrap'>" + card_html + "</div></div>", unsafe_allow_html=True)
+            except Exception:
+                pass
+
             top_score = results[0][0]
             exact_score = top_score
             double_options = {
@@ -1255,11 +2589,11 @@ if st.button("🔍 ANALYSER LE MATCH"):
             st.write(f"**xG (est.) :** {xg_home:.2f} vs {xg_away:.2f} (proxy)")
 
             st.subheader("🔎 Probabilités détaillées")
-            # Show top 8 from sim_results or probs
-            sim_list = sorted(sim_results.items(), key=lambda x: x[1], reverse=True)[:8]
-            st.write("Top scores (simulation %):")
-            for (h, a), p in sim_list:
-                st.write(f"{h}-{a}: {p:.2f}%")
+            # Show top exact scores combining Poisson and simulation
+            top_scores = top_exact_scores_from_models(home_attack, away_attack, sim_results=sim_results, probs=probs, n=8)
+            st.write("Top scores (combined %):")
+            for score, p in top_scores:
+                st.write(f"{score}: {p:.2f}%")
 
             st.write("")
             st.write("--")
@@ -1384,6 +2718,6 @@ if st.button("🔍 ANALYSER LE MATCH"):
 # Footer (toujours affiché)
 st.markdown("""
 <div class="app-footer">
-  <p>tout les droits reserver Football ia Analyse by TAKOU CYRILLE version 1.0 copey right 2026</p>
+  <p>tout les droits reserver Football ia Analyse by TAKOU CYRILLE version 1.0 copy right 2026</p>
 </div>
 """, unsafe_allow_html=True)
