@@ -3,4 +3,6 @@ requests>=2.30.0
 scipy>=1.11.0
 reportlab>=4.0
 pillow>=9.5.0
+# Optional helpers
+python-dotenv>=1.0.0
 # Add any other deps your environment needs

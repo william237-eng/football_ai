@@ -46,6 +46,20 @@ Then deploy with `gcloud run deploy` (configure `FD_API_KEY` as a secret or env 
 - `Dockerfile` — container image
 - `.gitignore`
 
+## SportMonks (nouvelle source principale)
+
+Cette version ajoute le support de SportMonks comme source principale de données (si vous fournissez une clé).
+Vous pouvez créer un fichier `config.py` à la racine avec les paramètres suivants (optionnel) :
+
+```python
+SPORTMONKS_API_KEY = "<VOTRE_CLE_SPORTMONKS>"
+SPORTMONKS_BASE_URL = "https://api.sportmonks.com/v3/football"
+HEADERS = {"Accept": "application/json"}
+```
+
+Le fichier `config.py` est facultatif : l'application lira aussi `st.secrets` et les variables d'environnement `SPORTMONKS_API_KEY` ou `FD_API_KEY`.
+
+
 If you want, I can:
 - Create the Git repo locally and show the exact `git` commands to push.
 - Prepare a minimal `app.yaml` for specific hosts.

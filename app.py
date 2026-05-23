@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from scipy.stats import poisson
-from datetime import datetime
+from datetime import datetime, timedelta
 import functools
 from requests.exceptions import RequestException
 import difflib
@@ -196,25 +196,42 @@ retries = Retry(total=3, backoff_factor=1, status_forcelist=(429, 500, 502, 503,
 adapter = HTTPAdapter(max_retries=retries)
 SESSION.mount('https://', adapter)
 SESSION.mount('http://', adapter)
+SESSION.mount('https://', adapter)
+SESSION.mount('http://', adapter)
 
 # --- SportMonks integration (primary data source) ---
+# Allow explicit config via a lightweight `config.py` (preferred), then Streamlit secrets, then env vars, then local_keys
 if 'SPORTMONKS_KEY' not in globals():
     SPORTMONKS_KEY = None
-# Prefer Streamlit secrets, then environment variable. Do NOT hardcode keys here.
+if 'SPORTMONKS_BASE' not in globals():
+    SPORTMONKS_BASE = None
+
+# Try to import a local `config.py` file provided by the user (non-sensitive simple config file)
 try:
-    # Streamlit secrets (if configured)
-    if hasattr(st, 'secrets') and st.secrets.get('SPORTMONKS_API_KEY'):
-        SPORTMONKS_KEY = st.secrets.get('SPORTMONKS_API_KEY')
+    import config as _cfg
+    SPORTMONKS_KEY = getattr(_cfg, 'SPORTMONKS_API_KEY', SPORTMONKS_KEY)
+    # support both names SPORTMONKS_BASE_URL or SPORTMONKS_BASE
+    SPORTMONKS_BASE = getattr(_cfg, 'SPORTMONKS_BASE_URL', getattr(_cfg, 'SPORTMONKS_BASE', SPORTMONKS_BASE))
+    # allow HEADERS customization
+    if getattr(_cfg, 'HEADERS', None):
+        HEADERS.update(_cfg.HEADERS)
 except Exception:
     pass
-if not SPORTMONKS_KEY:
-    SPORTMONKS_KEY = os.getenv('SPORTMONKS_API_KEY')
+
+# Prefer Streamlit secrets, then environment variable. Do NOT hardcode keys here.
+try:
+    if hasattr(st, 'secrets') and st.secrets.get('SPORTMONKS_API_KEY'):
+        SPORTMONKS_KEY = SPORTMONKS_KEY or st.secrets.get('SPORTMONKS_API_KEY')
+except Exception:
+    pass
+
+SPORTMONKS_KEY = SPORTMONKS_KEY or os.getenv('SPORTMONKS_API_KEY')
 
 if not SPORTMONKS_KEY:
     api_log('WARNING: SPORTMONKS_API_KEY not set. SportMonks disabled; football-data.org will be used as primary if available.')
-# Default to SportMonks v3 football base; allow overrides via SPORTMONKS_BASE env var.
-# Official new base format per v3: https://api.sportmonks.com/v3/football
-SPORTMONKS_BASE = os.getenv('SPORTMONKS_BASE', 'https://api.sportmonks.com/v3/football')
+
+# Default to SportMonks v3 football base; allow overrides via config or SPORTMONKS_BASE env var.
+SPORTMONKS_BASE = SPORTMONKS_BASE or os.getenv('SPORTMONKS_BASE', 'https://api.sportmonks.com/v3/football')
 
 # Optional: list of alternate bases to try if an endpoint is unavailable or returns deprecation/403.
 alts_env = os.getenv('SPORTMONKS_ALTERNATE_BASES')
@@ -596,8 +613,8 @@ def get_fixture_stats_sm(fixture_id: int):
         raw = None
     if not raw:
         return None
-    # return normalized container
-    return normalize_match_sm(raw.get('data') if isinstance(raw, dict) and 'data' in raw else raw)
+    # Return raw provider data (include statistics/events) to preserve live stats
+    return raw.get('data') if isinstance(raw, dict) and 'data' in raw else raw
 
 
 def get_standings_sm(league_id: int):
@@ -732,6 +749,19 @@ html, body, .stApp, .reportview-container, .main, .block-container {
 </div>
 """, unsafe_allow_html=True)
 
+# Extra CSS for LIVE UI (pulse, animated domination bar, badges)
+st.markdown("""
+<style>
+.live-badge{display:inline-flex;align-items:center;gap:8px;padding:6px 10px;border-radius:999px;background:linear-gradient(90deg,#ef4444,#fb7185);color:white;font-weight:800;box-shadow:0 8px 24px rgba(239,68,68,0.18);animation:livePulse 1.6s infinite}
+@keyframes livePulse{0%{transform:translateY(0)}50%{transform:translateY(-3px)}100%{transform:translateY(0)}}
+.dom-bar{height:12px;background:#e6eef9;border-radius:999px;overflow:hidden}
+.dom-bar-inner{height:100%;background:linear-gradient(90deg,#ef4444,#3b82f6);transition:width .6s cubic-bezier(.2,.9,.2,1)}
+.skeleton-match{background:linear-gradient(90deg,#f3f4f6 25%, #e6e7e9 37%, #f3f4f6 63%);background-size:400% 100%;animation:shimmer 1.2s linear infinite;border-radius:12px;padding:12px;margin-bottom:8px}
+.minute-pill{background:rgba(15,23,42,0.06);padding:6px 8px;border-radius:8px;font-weight:700}
+.live-score{font-size:28px;font-weight:900;color:#0f172a}
+</style>
+""", unsafe_allow_html=True)
+
 # Premium header CSS tweak
 st.markdown("""
 <style>
@@ -742,8 +772,8 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-# Runtime settings: demo disabled (strict live-only mode)
-_allow_demo = False
+# Runtime settings: demo enabled (fallback to demo data when no live matches)
+_allow_demo = True
 _auto_refresh = False
 try:
     _refresh_interval = int(os.getenv('REFRESH_INTERVAL', '30'))
@@ -763,6 +793,278 @@ try:
         FD_HEADERS['X-Auth-Token'] = FD_API_KEY
 except Exception:
     pass
+
+
+def get_competitions_sm():
+    """Attempt to fetch competitions/leagues from SportMonks (normalized list)."""
+    if not SPORTMONKS_KEY:
+        return None
+    try:
+        raw = sportmonks_get('/leagues') or ACTIVE_PROVIDER.leagues()
+    except Exception:
+        raw = None
+    if not raw:
+        return None
+    items = raw.get('data', []) if isinstance(raw, dict) and 'data' in raw else raw
+    result = []
+    for c in items:
+        try:
+            cid = c.get('id')
+            name = c.get('name') or c.get('league_name') or c.get('common_name')
+            area = c.get('country') or c.get('area') or c.get('region') or ''
+            area_code = c.get('code') or None
+            result.append({'id': cid, 'name': name, 'area': area, 'area_code': area_code, 'code': c.get('legacy_id')})
+        except Exception:
+            continue
+    return result
+
+
+def analyze_halftime_from_fixture(fixture_id: int):
+    """Compute simple first-half vs second-half stats from fixture events/statistics."""
+    try:
+        data = get_fixture_stats_sm(fixture_id)
+        if not data:
+            return None
+        # events may be nested under 'events' or in raw
+        events = []
+        if isinstance(data, dict) and data.get('raw') and isinstance(data.get('raw'), dict):
+            r = data.get('raw')
+            events = r.get('events') or r.get('timeline') or r.get('events', [])
+        # also accept data.get('events')
+        if not events:
+            events = data.get('events') or []
+
+        # aggregate simple metrics per half
+        fh = {'shots': 0, 'shots_on_target': 0, 'corners': 0, 'fouls': 0, 'yellow': 0, 'red': 0, 'goals': 0}
+        sh = fh.copy()
+
+        for e in events:
+            try:
+                minute = int(e.get('minute') or e.get('time', {}).get('minute') or 0)
+            except Exception:
+                minute = 0
+            etype = str(e.get('type') or e.get('event') or '').lower()
+            target = fh if minute <= 45 else sh
+            if 'goal' in etype:
+                target['goals'] += 1
+            if 'shot' in etype:
+                target['shots'] += 1
+                if 'on target' in etype or 'shot_on_target' in etype:
+                    target['shots_on_target'] += 1
+            if 'corner' in etype:
+                target['corners'] += 1
+            if 'foul' in etype:
+                target['fouls'] += 1
+            if 'yellow' in etype:
+                target['yellow'] += 1
+            if 'red' in etype:
+                target['red'] += 1
+
+        # compute intensity and fatigue proxy
+        fh_intensity = fh['shots'] + fh['corners'] * 1.2
+        sh_intensity = sh['shots'] + sh['corners'] * 1.2
+        fatigue = max(0, int((fh_intensity - sh_intensity) / (fh_intensity + 1) * 100))
+
+        return {'first_half': fh, 'second_half': sh, 'first_intensity': fh_intensity, 'second_intensity': sh_intensity, 'fatigue_proxy': fatigue}
+    except Exception:
+        return None
+
+
+def aggregate_competitions(limit: int = 500):
+    """Return a deduplicated list of competitions from both providers and fallback lists."""
+    comps = []
+    seen = set()
+    # try SportMonks
+    try:
+        sm = get_competitions_sm()
+        if sm:
+            for c in sm:
+                key = (str(c.get('name')).lower(), str(c.get('area')).lower())
+                if key in seen:
+                    continue
+                seen.add(key)
+                comps.append(c)
+    except Exception:
+        pass
+
+    # try football-data
+    try:
+        fd = get_competitions_fd()
+        if fd:
+            for c in fd:
+                key = (str(c.get('name')).lower(), str(c.get('area') or '').lower())
+                if key in seen:
+                    continue
+                seen.add(key)
+                comps.append(c)
+    except Exception:
+        pass
+
+    # fallback curated list already used in get_competitions_fd
+    return comps[:limit]
+
+
+def get_all_live_matches(limit: int = 50):
+    """Try multiple providers to return a unified list of live matches (normalized)."""
+    results = []
+    # SportMonks live
+    try:
+        lm = get_live_fixtures_sm(limit=limit)
+        if lm:
+            for m in lm:
+                # normalize minimal fields
+                results.append({
+                    'id': m.get('id'),
+                    'home_name': m.get('home_name') or m.get('home_team_name') or _safe_get(m.get('raw') or {}, 'localTeam', 'data', default={}).get('name'),
+                    'away_name': m.get('away_name') or m.get('away_team_name') or _safe_get(m.get('raw') or {}, 'visitorTeam', 'data', default={}).get('name'),
+                    'competition': (m.get('league', {}) or {}).get('data', {}).get('name') if m.get('league') else m.get('competition_name') or m.get('competition_label'),
+                    'minute': _safe_get(m, 'time', 'minute') or _safe_get(m, 'minute') or '',
+                    'score_home': m.get('scores', {}).get('localteam_score') if m.get('scores') else None,
+                    'score_away': m.get('scores', {}).get('visitorteam_score') if m.get('scores') else None,
+                    'raw': m,
+                })
+    except Exception:
+        pass
+
+    # football-data live fallback
+    try:
+        data_live = safe_get_json(f"{FD_BASE}/matches", {"status": "LIVE"})
+        if isinstance(data_live, dict):
+            for m in data_live.get('matches', [])[:limit]:
+                results.append({
+                    'id': m.get('id'),
+                    'home_name': m.get('homeTeam', {}).get('name'),
+                    'away_name': m.get('awayTeam', {}).get('name'),
+                    'competition': m.get('competition', {}).get('name') if m.get('competition') else None,
+                    'minute': m.get('minute') or '',
+                    'score_home': m.get('score', {}).get('fullTime', {}).get('home'),
+                    'score_away': m.get('score', {}).get('fullTime', {}).get('away'),
+                    'raw': m,
+                })
+    except Exception:
+        pass
+
+    # fallback to demo data if no live matches found
+    if not results:
+        try:
+            demo_data = cache_read('demo_matches.json') or []
+            for m in demo_data[:limit]:
+                results.append({
+                    'id': m.get('home_id') * 1000 + m.get('away_id'),
+                    'home_name': m.get('home_name'),
+                    'away_name': m.get('away_name'),
+                    'competition': m.get('competition_name'),
+                    'minute': '42' if m.get('status') == 'LIVE' else '-',
+                    'score_home': m.get('score_home', 0),
+                    'score_away': m.get('score_away', 0),
+                    'raw': m,
+                })
+        except Exception:
+            pass
+
+    # dedupe by names
+    uniq = []
+    seen_keys = set()
+    for r in results:
+        key = (str(r.get('home_name')).lower() if r.get('home_name') else '') + '::' + (str(r.get('away_name')).lower() if r.get('away_name') else '')
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        uniq.append(r)
+    return uniq[:limit]
+
+
+def build_predictions_for_matches(matches: list, max_items: int = 12):
+    """For each match attempt quick prediction using existing analysis engine. Returns list of cards dicts."""
+    cards = []
+    for m in matches[:max_items]:
+        try:
+            home = m.get('home_name') or (m.get('raw') or {}).get('home_name') or ''
+            away = m.get('away_name') or (m.get('raw') or {}).get('away_name') or ''
+            comp = m.get('competition') or ''
+            # try to map to team ids via competition teams
+            comp_id = None
+            # attempt to infer comp id by searching competitions
+            try:
+                comps = aggregate_competitions(200)
+                for c in comps:
+                    if c and comp and comp.lower() in (str(c.get('name') or '').lower()):
+                        comp_id = c.get('id') or c.get('code')
+                        break
+            except Exception:
+                comp_id = None
+
+            home_id = None
+            away_id = None
+            if comp_id:
+                try:
+                    teams = get_teams_for_competition(comp_id) or []
+                    for t in teams:
+                        if t and home and t.get('name') and home.lower() in t.get('name').lower():
+                            home_id = t.get('id')
+                        if t and away and t.get('name') and away.lower() in t.get('name').lower():
+                            away_id = t.get('id')
+                except Exception:
+                    pass
+
+            home_stats = None
+            away_stats = None
+            if home_id and comp_id:
+                home_stats = get_team_stats_by_id(home_id, comp_id)
+            if not home_stats and comp_id:
+                home_stats = get_team_stats_fd(home, comp_id)
+            if away_id and comp_id:
+                away_stats = get_team_stats_by_id(away_id, comp_id)
+            if not away_stats and comp_id:
+                away_stats = get_team_stats_fd(away, comp_id)
+
+            # fallback: try to search by name globally
+            if not home_stats:
+                try:
+                    home_stats = get_team_stats_fd(home, comp_id or '')
+                except Exception:
+                    home_stats = None
+            if not away_stats:
+                try:
+                    away_stats = get_team_stats_fd(away, comp_id or '')
+                except Exception:
+                    away_stats = None
+
+            if not home_stats or not away_stats:
+                # cannot build high-fidelity prediction without stats; skip
+                continue
+
+            ha = home_stats.get('attack') if isinstance(home_stats, dict) else None
+            aa = away_stats.get('attack') if isinstance(away_stats, dict) else None
+            if ha is None or aa is None:
+                continue
+
+            # if live fixture, fetch live stats & events to feed fusion engine
+            live_stats = None
+            momentum = None
+            fatigue = 0
+            try:
+                fid = m.get('id')
+                if fid:
+                    live_stats = get_live_stats_for_fixture(fid)
+                    # events for momentum
+                    events = live_stats.get('events') if isinstance(live_stats, dict) else None
+                    if events:
+                        momentum = compute_simple_momentum_from_events(events)
+                        # simple fatigue proxy: count of fouls/cards
+                        f_h = int((live_stats.get('fouls') or {}).get('home') or 0)
+                        f_a = int((live_stats.get('fouls') or {}).get('away') or 0)
+                        fatigue = min(80, f_h + f_a)
+            except Exception:
+                live_stats = None
+
+            fused = super_prediction_engine(home_stats, away_stats, live_stats=live_stats, momentum=momentum, fatigue=fatigue, h2h=None, home_name=home, away_name=away)
+            if not fused:
+                continue
+            cards.append({'match': m, 'analysis': fused})
+        except Exception:
+            continue
+    return cards
 
 
 # -----------------------------------
@@ -881,22 +1183,32 @@ def get_teams_for_competition(comp_id):
         code = he.response.status_code if getattr(he, 'response', None) is not None else 'N/A'
         msg = he.response.text[:500] if getattr(he, 'response', None) is not None else str(he)
         api_log(f"HTTPError {code} when fetching teams for {comp_id}: {msg}")
-        st.error(f"Erreur API football-data.org ({code}) lors du chargement des équipes")
+        # Attempt to return cached teams rather than showing a blocking error in UI
+        cached = cache_read(f"teams_{comp_id}")
+        if cached:
+            api_log(f"Loaded teams_{comp_id} from cache after HTTPError {code}")
+            return cached
+        # otherwise log and return empty list silently
         return []
     except requests.Timeout:
         api_log(f"Timeout when fetching teams for {comp_id}")
-        st.error("Timeout lors du chargement des équipes")
+        cached = cache_read(f"teams_{comp_id}")
+        if cached:
+            api_log(f"Loaded teams_{comp_id} from cache after timeout")
+            return cached
         return []
     except requests.ConnectionError as ce:
         api_log(f"Connection error when fetching teams for {comp_id}: {ce}")
-        msg = str(ce)
-        if 'Failed to resolve' in msg or 'getaddrinfo failed' in msg:
-            st.error("Erreur réseau: impossible de résoudre le nom de domaine api.football-data.org (vérifiez DNS/proxy).")
-        else:
-            st.error("Connexion refusée lors du chargement des équipes")
+        cached = cache_read(f"teams_{comp_id}")
+        if cached:
+            api_log(f"Loaded teams_{comp_id} from cache after connection error")
+            return cached
         return []
     except Exception as e:
         api_log(f"Failed to load teams for competition {comp_id}: {e}")
+        cached = cache_read(f"teams_{comp_id}")
+        if cached:
+            return cached
         return []
 
     teams = data.get("teams", []) if isinstance(data, dict) else []
@@ -1423,6 +1735,674 @@ def parse_match_datetime(dt_str: str):
         return dt_str
 
 
+def get_live_stats_for_fixture(fixture_id: int):
+    """Return normalized live statistics for a fixture using provider adapters."""
+    try:
+        data = get_fixture_stats_sm(fixture_id)
+        if not data:
+            return None
+
+        stats = {}
+
+        def to_number(v):
+            try:
+                if v is None:
+                    return 0
+                if isinstance(v, (int, float)):
+                    return v
+                s = str(v).strip()
+                # remove percent
+                if s.endswith('%'):
+                    s = s[:-1].strip()
+                # sometimes value is like '50%' or '1.23'
+                if s == '':
+                    return 0
+                # try int then float
+                try:
+                    return int(s)
+                except Exception:
+                    try:
+                        return float(s)
+                    except Exception:
+                        return 0
+            except Exception:
+                return 0
+
+        # helper to set normalized stat
+        def set_stat(key, home_v, away_v):
+            try:
+                stats[key] = {'home': to_number(home_v), 'away': to_number(away_v)}
+            except Exception:
+                stats[key] = {'home': 0, 'away': 0}
+
+        # 1) If provider returns 'statistics' list (SportMonks style)
+        try:
+            if isinstance(data, dict) and data.get('statistics'):
+                for s in data.get('statistics', []):
+                    k = (s.get('type') or s.get('name') or '').lower()
+                    home_v = s.get('home') if 'home' in s else s.get('local') if 'local' in s else s.get('home_value') if 'home_value' in s else _safe_get(s, 'value', 'home')
+                    away_v = s.get('away') if 'away' in s else s.get('visitor') if 'visitor' in s else s.get('away_value') if 'away_value' in s else _safe_get(s, 'value', 'away')
+                    if not k:
+                        continue
+                    if 'possession' in k:
+                        set_stat('possession', home_v, away_v)
+                    elif 'on target' in k or 'shots on target' in k or 'shot_on_target' in k or 'shots_on_target' in k:
+                        set_stat('shots_on_target', home_v, away_v)
+                    elif 'shot' in k and 'on target' not in k:
+                        set_stat('shots', home_v, away_v)
+                    elif 'corner' in k:
+                        set_stat('corners', home_v, away_v)
+                    elif 'foul' in k:
+                        set_stat('fouls', home_v, away_v)
+                    elif 'xg' in k or 'expected' in k:
+                        set_stat('xg', home_v, away_v)
+                    elif 'yellow' in k:
+                        set_stat('yellow', home_v, away_v)
+                    elif 'red' in k:
+                        set_stat('red', home_v, away_v)
+                    elif 'offside' in k or 'offsides' in k:
+                        set_stat('offsides', home_v, away_v)
+                    elif 'pass' in k and ('accuracy' in k or '%' in str(home_v) or '%' in str(away_v)):
+                        set_stat('pass_accuracy', home_v, away_v)
+
+        except Exception:
+            pass
+
+        # 2) If provider returns flat 'stats' dict mapping -> use common keys
+        try:
+            if isinstance(data, dict) and data.get('stats') and isinstance(data.get('stats'), dict):
+                sd = data.get('stats')
+                # try multiple known keys
+                for kname in ('possession', 'possession_percentage'):
+                    if kname in sd:
+                        set_stat('possession', _safe_get(sd, kname, 'home'), _safe_get(sd, kname, 'away'))
+                for kname in ('shots_on_target', 'shotsOnTarget', 'shots_on_target_home'):
+                    if kname in sd:
+                        set_stat('shots_on_target', _safe_get(sd, kname, 'home'), _safe_get(sd, kname, 'away'))
+                for kname in ('shots', 'total_shots'):
+                    if kname in sd:
+                        set_stat('shots', _safe_get(sd, kname, 'home'), _safe_get(sd, kname, 'away'))
+                for kname in ('corners',):
+                    if kname in sd:
+                        set_stat('corners', _safe_get(sd, kname, 'home'), _safe_get(sd, kname, 'away'))
+                for kname in ('fouls', 'fouls_committed'):
+                    if kname in sd:
+                        set_stat('fouls', _safe_get(sd, kname, 'home'), _safe_get(sd, kname, 'away'))
+                for kname in ('xg', 'expected_goals'):
+                    if kname in sd:
+                        set_stat('xg', _safe_get(sd, kname, 'home'), _safe_get(sd, kname, 'away'))
+                for kname in ('yellow', 'yellow_cards', 'yellowcard'):
+                    if kname in sd:
+                        set_stat('yellow', _safe_get(sd, kname, 'home'), _safe_get(sd, kname, 'away'))
+                for kname in ('red', 'red_cards', 'redcard'):
+                    if kname in sd:
+                        set_stat('red', _safe_get(sd, kname, 'home'), _safe_get(sd, kname, 'away'))
+                for kname in ('offsides', 'offside'):
+                    if kname in sd:
+                        set_stat('offsides', _safe_get(sd, kname, 'home'), _safe_get(sd, kname, 'away'))
+                for kname in ('pass_accuracy', 'passing_accuracy'):
+                    if kname in sd:
+                        set_stat('pass_accuracy', _safe_get(sd, kname, 'home'), _safe_get(sd, kname, 'away'))
+        except Exception:
+            pass
+
+        # 3) Check top-level keys commonly returned
+        try:
+            # possession at top
+            if not stats.get('possession'):
+                p = _safe_get(data, 'possession', default=None)
+                if isinstance(p, dict):
+                    set_stat('possession', _safe_get(p, 'home'), _safe_get(p, 'away'))
+            # shots_on_target
+            if not stats.get('shots_on_target'):
+                sot = _safe_get(data, 'shots_on_target', default=None) or _safe_get(data, 'shotsOnTarget', default=None)
+                if isinstance(sot, dict):
+                    set_stat('shots_on_target', _safe_get(sot, 'home'), _safe_get(sot, 'away'))
+            # corners
+            if not stats.get('corners'):
+                c = _safe_get(data, 'corners', default=None)
+                if isinstance(c, dict):
+                    set_stat('corners', _safe_get(c, 'home'), _safe_get(c, 'away'))
+        except Exception:
+            pass
+
+        # Ensure all expected keys exist (default 0)
+        for key in ('possession','shots_on_target','shots','corners','fouls','xg','yellow','red','offsides','pass_accuracy'):
+            if key not in stats:
+                stats[key] = {'home': 0, 'away': 0}
+
+        # keep raw snapshot too
+        try:
+            stats['raw'] = data
+        except Exception:
+            pass
+
+        return stats
+    except Exception:
+        return None
+
+
+def interpret_live_stats(stats: dict, home_name: str, away_name: str) -> dict:
+    """Return short interpretation strings and domination percentages from normalized stats."""
+    if not stats:
+        return {'texts': ['Données de match en direct non disponibles.'], 'domination': {'home': 50, 'away': 50}}
+
+    # possession
+    try:
+        pos = stats.get('possession') or stats.get('possession_percentage') or {}
+        ph = int(pos.get('home') or 0)
+        pa = int(pos.get('away') or 0)
+    except Exception:
+        ph = 0
+        pa = 0
+
+    # shots
+    def val(k):
+        try:
+            v = stats.get(k, {})
+            return int(v.get('home') or 0), int(v.get('away') or 0)
+        except Exception:
+            return 0, 0
+
+    shots_on_h, shots_on_a = val('shots_on_target')
+    shots_tot_h, shots_tot_a = val('shots')
+    corners_h, corners_a = val('corners')
+    fouls_h, fouls_a = val('fouls')
+    yellow_h, yellow_a = val('yellow')
+    red_h, red_a = val('red')
+    offs_h, offs_a = val('offsides')
+    pass_h, pass_a = val('pass_accuracy')
+
+    texts = []
+    # possession interpretation
+    if ph > pa + 10:
+        texts.append(f"{home_name} domine totalement la possession ({ph}% vs {pa}%).")
+    elif pa > ph + 10:
+        texts.append(f"{away_name} domine la possession ({pa}% vs {ph}%).")
+    else:
+        texts.append(f"Possession équilibrée: {home_name} {ph}% — {away_name} {pa}%.")
+
+    # shots interpretation
+    if shots_on_h + shots_on_a > 0:
+        if shots_on_h > shots_on_a + 1:
+            texts.append(f"{home_name} est plus dangereux devant le but ({shots_on_h} tirs cadrés).")
+        elif shots_on_a > shots_on_h + 1:
+            texts.append(f"{away_name} crée plus d'occasions ({shots_on_a} tirs cadrés).")
+        else:
+            texts.append("Les deux équipes se créent des occasions similaires.")
+
+    # pressure / attack
+    attacks_h = shots_tot_h + corners_h
+    attacks_a = shots_tot_a + corners_a
+    if attacks_h > attacks_a + 3:
+        texts.append(f"Pressing offensif fort de {home_name} ({attacks_h} actions).")
+    elif attacks_a > attacks_h + 3:
+        texts.append(f"Pression offensive notable de {away_name} ({attacks_a} actions).")
+
+    # discipline
+    if red_h or red_a:
+        if red_h > red_a:
+            texts.append(f"Carton rouge pour {home_name}, situation défavorable.")
+        elif red_a > red_h:
+            texts.append(f"Carton rouge pour {away_name}, avantage numérique probable.")
+
+    if yellow_h + yellow_a > 3:
+        texts.append("Match engagé: nombreuses fautes / cartons jaunes.")
+
+    # passing
+    if pass_h and pass_a:
+        try:
+            if pass_h > pass_a + 6:
+                texts.append(f"{home_name} est plus précis dans les passes ({pass_h}% de réussite).")
+            elif pass_a > pass_h + 6:
+                texts.append(f"{away_name} montre une meilleure précision de passes ({pass_a}%).")
+        except Exception:
+            pass
+
+    # xG if present
+    try:
+        xg_h = float(stats.get('xg', {}).get('home') or 0)
+        xg_a = float(stats.get('xg', {}).get('away') or 0)
+        if xg_h or xg_a:
+            if xg_h > xg_a + 0.3:
+                texts.append(f"xG indique une domination claire de {home_name} ({xg_h:.2f} vs {xg_a:.2f}).")
+            elif xg_a > xg_h + 0.3:
+                texts.append(f"xG penche pour {away_name} ({xg_a:.2f} vs {xg_h:.2f}).")
+            else:
+                texts.append(f"xG serré: {xg_h:.2f} — {xg_a:.2f}.")
+    except Exception:
+        pass
+
+    # domination bar
+    total = max(1, ph + pa)
+    dom_home = int(round(ph / total * 100)) if total else 50
+    dom_away = 100 - dom_home
+
+    return {'texts': texts, 'domination': {'home': dom_home, 'away': dom_away}, 'raw': stats}
+
+
+def format_live_meta(lm: dict) -> dict:
+    """Normalize a live-match object to common display fields: status, minute_str, score, competition, teams."""
+    try:
+        # attempt common fields first
+        home_name = lm.get('home_name') or lm.get('home') or lm.get('home_team_name') or _safe_get(lm.get('raw') or {}, 'localTeam', 'data', default={}).get('name')
+        away_name = lm.get('away_name') or lm.get('away') or lm.get('away_team_name') or _safe_get(lm.get('raw') or {}, 'visitorTeam', 'data', default={}).get('name')
+
+        # score extraction
+        score_h = None
+        score_a = None
+        if isinstance(lm.get('raw'), dict):
+            raw = lm.get('raw')
+            score_h = _safe_get(raw, 'scores', default={}).get('localteam_score') or _safe_get(raw, 'scores', 'localteam')
+            score_a = _safe_get(raw, 'scores', default={}).get('visitorteam_score') or _safe_get(raw, 'scores', 'visitorteam')
+        # football-data style
+        if score_h is None:
+            score_h = _safe_get(lm, 'score', default={}).get('fullTime', {}).get('home') or lm.get('score_home')
+            score_a = _safe_get(lm, 'score', default={}).get('fullTime', {}).get('away') or lm.get('score_away')
+
+        # status and minute
+        status_raw = (lm.get('status') or _safe_get(lm, 'time') or '')
+        status = str(status_raw).upper() if status_raw else (str(lm.get('time_status') or '').upper() or 'NS')
+        minute = ''
+        try:
+            # try common minute fields
+            minute = lm.get('minute') or _safe_get(lm, 'time', default={}).get('minute') or _safe_get(lm.get('raw') or {}, 'time', default={}).get('minute') or ''
+        except Exception:
+            minute = ''
+
+        # normalize status mapping
+        if status in ('NS', 'SCHEDULED', 'TBD'):
+            status_label = 'NS'
+        elif status in ('LIVE', 'IN_PLAY', 'INPLAY') or str(minute).isdigit():
+            status_label = 'LIVE'
+        elif status in ('HT', 'HALFTIME'):
+            status_label = 'HT'
+        elif status in ('FT', 'FINISHED', 'ENDED'):
+            status_label = 'FT'
+        else:
+            status_label = status or 'NS'
+
+        minute_str = ''
+        try:
+            if status_label == 'LIVE' and minute:
+                minute_int = int(minute) if str(minute).isdigit() else None
+                if minute_int is not None:
+                    minute_str = f"🔴 LIVE • {minute_int}'"
+                else:
+                    minute_str = "🔴 LIVE"
+            elif status_label == 'HT':
+                minute_str = '⏸️ HT'
+            elif status_label == 'FT':
+                minute_str = '✅ FT'
+            else:
+                minute_str = 'NS'
+        except Exception:
+            minute_str = 'NS'
+
+        # competition
+        comp = lm.get('competition') or lm.get('competition_name') or _safe_get(lm.get('raw') or {}, 'league', 'data', default={}).get('name') or ''
+
+        return {
+            'home_name': home_name or 'Domicile',
+            'away_name': away_name or 'Extérieur',
+            'score_h': score_h if score_h is not None else 0,
+            'score_a': score_a if score_a is not None else 0,
+            'status_label': status_label,
+            'minute_str': minute_str,
+            'competition': comp,
+            'raw': lm,
+        }
+    except Exception:
+        return {'home_name': 'Domicile', 'away_name': 'Extérieur', 'score_h': 0, 'score_a': 0, 'status_label': 'NS', 'minute_str': 'NS', 'competition': '', 'raw': lm}
+
+
+def extract_lineups_from_fixture(fixture_id: int):
+    """Attempt to fetch and normalize lineups for a fixture via provider."""
+    try:
+        raw = ACTIVE_PROVIDER.fixture(fixture_id, include='lineups')
+    except Exception:
+        raw = None
+    if not raw:
+        return None
+    data = raw.get('data') if isinstance(raw, dict) and 'data' in raw else raw
+    # SportMonks often provides 'lineup' or 'lineups' nested
+    try:
+        lineups = data.get('lineups') or data.get('lineup') or []
+        # normalize to dict: {'home': {...}, 'away': {...}}
+        result = {'home': {}, 'away': {}}
+        for l in lineups:
+            side = l.get('team') or l.get('type') or ''
+            # heuristics
+            if str(l.get('side')).lower() in ('home', 'local', 'home_team') or l.get('team_id') == data.get('localteam_id'):
+                result['home'] = l
+            elif str(l.get('side')).lower() in ('away', 'visitor', 'visitor_team') or l.get('team_id') == data.get('visitorteam_id'):
+                result['away'] = l
+        return result
+    except Exception:
+        return None
+
+
+def compute_simple_momentum_from_events(events: list, window: int = 5):
+    """Build a simple momentum series from match events (goals, shots, cards) returning list of ints."""
+    if not events:
+        return []
+    # map event types to weights
+    weights = {'goal': 5, 'shot': 1, 'shot_on_target': 2, 'yellowcard': -1, 'redcard': -3, 'corner': 1}
+    series = []
+    score = 0
+    for e in events:
+        t = str(e.get('type') or e.get('event') or '').lower()
+        home = bool(e.get('team_id') == e.get('match', {}).get('localteam_id')) if isinstance(e, dict) else False
+        w = weights.get(t, 0)
+        # goal for home increases, against decreases
+        if 'goal' in t:
+            if e.get('home') or e.get('team') == 'home' or e.get('team_id') == e.get('match', {}).get('localteam_id'):
+                score += 5
+            else:
+                score -= 5
+        else:
+            score += w
+        series.append(score)
+    # smooth into fixed-length by window sampling
+    if not series:
+        return []
+    return series
+
+
+def get_team_squad(team_id: int):
+    """Attempt to fetch team squad / players list from active provider or football-data."""
+    if not team_id:
+        return None
+    try:
+        # Try provider team endpoint
+        raw = None
+        try:
+            raw = ACTIVE_PROVIDER.team(team_id)
+        except Exception:
+            raw = None
+
+        if raw and isinstance(raw, dict):
+            data = raw.get('data') if 'data' in raw else raw
+            # try common fields: 'squad', 'players'
+            squad = []
+            if isinstance(data.get('squad'), list):
+                for p in data.get('squad'):
+                    name = p.get('fullname') or p.get('name') or p.get('common_name') or p.get('player_name')
+                    if name:
+                        squad.append(name)
+            elif isinstance(data.get('players'), list):
+                for p in data.get('players'):
+                    name = p.get('name') or p.get('fullname')
+                    if name:
+                        squad.append(name)
+            # fallback: look for nested 'data' list
+            if not squad and isinstance(data, dict):
+                for k in ('squad', 'players', 'data'):
+                    if isinstance(data.get(k), list):
+                        for p in data.get(k):
+                            name = p.get('name') or p.get('fullname')
+                            if name:
+                                squad.append(name)
+
+            return squad if squad else None
+    except Exception:
+        return None
+
+
+def detect_rotations_and_absences(lineup_players: list, squad_players: list, recent_starters: list = None):
+    """Return detection dict: rotation_level, missing_key_players list, is_rotated boolean."""
+    try:
+        lineup_set = set([p.lower() for p in (lineup_players or []) if p])
+        squad_set = set([p.lower() for p in (squad_players or []) if p])
+        recent_set = set([p.lower() for p in (recent_starters or []) if p]) if recent_starters else set()
+    except Exception:
+        lineup_set = set()
+        squad_set = set()
+        recent_set = set()
+
+    # rotation score: proportion of starters not present in squad's first-choice (recent_starters preferred)
+    if recent_set:
+        missing_from_recent = [p for p in recent_set if p not in lineup_set]
+        rot_count = len(missing_from_recent)
+        is_rotated = rot_count >= 3
+    else:
+        # fallback: compare to squad list presence
+        not_in_squad = [p for p in lineup_set if p not in squad_set]
+        rot_count = len(not_in_squad)
+        is_rotated = rot_count >= 3
+
+    # detect missing key players: take top 3 from recent_starters if available else from squad (first three)
+    key_players = []
+    if recent_set:
+        key_players = list(recent_set)[:3]
+    elif squad_players:
+        key_players = [p.lower() for p in (squad_players or [])[:3]]
+
+    missing_keys = [kp for kp in key_players if kp and kp not in lineup_set]
+    # format back to readable names (capitalize)
+    missing_keys_fmt = [kp.title() for kp in missing_keys]
+
+    rotation_level = 'High' if is_rotated else 'Medium' if rot_count == 2 else 'Low'
+    return {'is_rotated': is_rotated, 'rotation_count': rot_count, 'rotation_level': rotation_level, 'missing_key_players': missing_keys_fmt}
+
+
+def super_prediction_engine(home_stats: dict, away_stats: dict, live_stats: dict = None, momentum: list = None, fatigue: float = 0.0, h2h: dict = None, home_name: str = '', away_name: str = '', home_advantage: float = 0.06):
+    """Advanced fusion engine combining Poisson base with live modifiers and momentum.
+
+    Returns a dict similar to analyze_match_advanced with blended probabilities and a global confidence.
+    """
+    try:
+        # base attack values
+        home_attack = (home_stats.get('attack') if isinstance(home_stats, dict) else (home_stats or 0)) or 0.5
+        away_attack = (away_stats.get('attack') if isinstance(away_stats, dict) else (away_stats or 0)) or 0.5
+
+        # apply home advantage
+        home_attack = home_attack * (1 + home_advantage)
+
+        # adjust by possession
+        try:
+            pos = live_stats.get('possession') if live_stats else None
+            if pos:
+                ph = float(pos.get('home') or 50)
+                pa = float(pos.get('away') or 50)
+                # nudge attacks by possession diff (scaled)
+                diff = (ph - pa) / 100.0
+                home_attack *= (1 + diff * 0.35)
+                away_attack *= (1 - diff * 0.35)
+        except Exception:
+            pass
+
+        # xG adjustment if available
+        try:
+            xg = live_stats.get('xg') if live_stats else None
+            if xg:
+                xgh = float(xg.get('home') or 0)
+                xga = float(xg.get('away') or 0)
+                # blend xG into attack estimates
+                home_attack = home_attack * 0.6 + max(0.05, xgh) * 0.4
+                away_attack = away_attack * 0.6 + max(0.05, xga) * 0.4
+        except Exception:
+            pass
+
+        # momentum influence: recent positive momentum for home increases attack
+        try:
+            if momentum and len(momentum) > 0:
+                mom_score = (momentum[-1] - (sum(momentum)/len(momentum))) if len(momentum) > 1 else momentum[-1]
+                # scale mom_score into small percentage
+                adj = max(-0.15, min(0.15, mom_score / 20.0))
+                home_attack *= (1 + adj)
+                away_attack *= (1 - adj)
+        except Exception:
+            pass
+
+        # fatigue reduces both attacks (more for away if travel unknown)
+        try:
+            fatigue_frac = min(0.4, max(0.0, float(fatigue) / 100.0))
+            home_attack *= (1 - fatigue_frac * 0.2)
+            away_attack *= (1 - fatigue_frac * 0.2)
+        except Exception:
+            pass
+
+        # compute base Poisson probabilities
+        probs, home_dist, away_dist = full_score_distribution(home_attack, away_attack, max_goals=6)
+        oneXtwo = compute_1x2(probs)
+
+        # compute confidence: based on availability of inputs and dispersion
+        conf = 50
+        conf += min(20, int(home_stats.get('matches', 0) / 5)) if home_stats else 0
+        conf += min(20, int(away_stats.get('matches', 0) / 5)) if away_stats else 0
+        # higher when live_stats available
+        if live_stats:
+            conf += 8
+        if momentum:
+            conf += 5
+        # penalize if little data
+        if (not home_stats) or (not away_stats):
+            conf -= 20
+
+        conf = max(8, min(98, conf))
+
+        # derive recommended bets
+        btts = compute_btts(probs)
+        thresholds = compute_threshold_probabilities(home_attack, away_attack)[0]
+
+        # probable exact score from Poisson mode
+        top = max(probs.items(), key=lambda x: x[1])[0]
+        sh, sa = top
+
+        return {
+            'home_attack': home_attack,
+            'away_attack': away_attack,
+            'probs': probs,
+            'oneXtwo': oneXtwo,
+            'btts': btts,
+            'thresholds': thresholds,
+            'predicted_score': f"{sh}-{sa}",
+            'confidence': conf,
+            'recommendation': 'SAFE' if conf >= 72 else 'MEDIUM' if conf >= 55 else 'RISKY'
+        }
+    except Exception:
+        return None
+
+
+def detect_match_stakes(home_name: str, away_name: str, competition: str, home_position: int = None, away_position: int = None, home_points: int = None, away_points: int = None, league_size: int = 20) -> dict:
+    """IA pour détecter automatiquement l'enjeu du match (derby, relégation, qualification, etc.)"""
+    stakes = []
+    stake_level = 'NORMAL'
+    
+    competition_lower = (competition or '').lower()
+    home_lower = (home_name or '').lower()
+    away_lower = (away_name or '').lower()
+    
+    # Détections d'enjeux spécifiques
+    if competition_lower in ['coupe du monde', 'world cup', 'fifa world cup']:
+        stakes.append('🌍 Tournoi international majeur')
+        stake_level = 'CRITICAL'
+    elif competition_lower in ['euro', 'copa america', 'can', 'african cup']:
+        stakes.append('🏆 Championnat continental')
+        stake_level = 'CRITICAL'
+    elif competition_lower in ['ligue des champions', 'champions league', 'ucl']:
+        if 'finale' in competition_lower or 'final' in competition_lower:
+            stakes.append('⭐ FINALE LIGUE DES CHAMPIONS')
+            stake_level = 'CRITICAL'
+        else:
+            stakes.append('🏅 Ligue des Champions')
+            stake_level = 'HIGH'
+    elif competition_lower in ['europa league', 'conference league']:
+        stakes.append('🎯 Compétition européenne')
+        stake_level = 'HIGH'
+    
+    # Détection des derbies
+    derby_keywords = [
+        ('manchester', ['manchester united', 'manchester city']),
+        ('liverpool', ['liverpool', 'everton']),
+        ('london', ['arsenal', 'tottenham', 'chelsea', 'west ham']),
+        ('milan', ['ac milan', 'inter', 'inter milan']),
+        ('rome', ['roma', 'lazio']),
+        ('madrid', ['real madrid', 'atletico']),
+        ('barcelona', ['barcelona', 'espanyol']),
+        ('el clasico', ['real madrid', 'barcelona']),
+        ('paris', ['psg', 'paris']),
+    ]
+    
+    for derby_name, teams in derby_keywords:
+        if any(t in home_lower or t in away_lower for t in teams):
+            if all(any(t2 in home_lower or t2 in away_lower for t2 in teams) for _ in [1]):
+                stakes.append(f'🔥 DERBY - {derby_name.upper()}')
+                stake_level = 'HIGH'
+                break
+    
+    # Détection relégation/maintien
+    if home_position and away_position and league_size:
+        relega_zone = league_size - 3
+        if home_position >= relega_zone or away_position >= relega_zone:
+            stakes.append('⚠️ Enjeu de maintien')
+            stake_level = 'HIGH'
+    
+    # Détection qualification européenne
+    if home_position and league_size:
+        if home_position <= 4 and home_position > 1:
+            stakes.append('🌍 Qualification européenne')
+            stake_level = 'HIGH'
+        elif away_position and away_position <= 4 and away_position > 1:
+            stakes.append('🌍 Qualification européenne'  )
+            stake_level = 'HIGH'
+    
+    # Détection leadership
+    if home_points and away_points:
+        if abs(home_points - away_points) < 3 and home_position == 1:
+            stakes.append('👑 Combat pour le leadership')
+            stake_level = 'MEDIUM'
+    
+    if not stakes:
+        stakes.append('⚽ Match régulier')
+        stake_level = 'NORMAL'
+    
+    return {
+        'stakes': stakes,
+        'level': stake_level,
+        'description': ' | '.join(stakes[:2])  # limiter à 2 principaux
+    }
+
+
+def format_competition_label(comp: dict) -> str:
+    """Return a human-friendly label for a competition dict.
+
+    Expected keys: name, area, area_code, code
+    """
+    if not comp:
+        return "Unknown Competition"
+    try:
+        name = comp.get('name') or comp.get('competition_name') or ''
+        area = comp.get('area') or comp.get('area_name') or ''
+        code = comp.get('code') or comp.get('id') or ''
+        parts = [p for p in (name, area) if p]
+        label = " — ".join(parts) if parts else (name or code or 'Competition')
+        return label
+    except Exception:
+        return str(comp)
+
+
+def country_code_to_emoji(code: str) -> str:
+    """Convert ISO 2-letter country code to regional indicator emoji (e.g. 'FR' -> 🇫🇷).
+
+    If input invalid, returns empty string.
+    """
+    try:
+        if not code or not isinstance(code, str):
+            return ''
+        c = code.strip().upper()
+        if len(c) != 2:
+            return ''
+        # Regional Indicator Symbol Letter A starts at 0x1F1E6
+        OFFSET = 0x1F1E6
+        first = chr(OFFSET + (ord(c[0]) - ord('A')))
+        second = chr(OFFSET + (ord(c[1]) - ord('A')))
+        return first + second
+    except Exception:
+        return ''
+
+
 @st.cache_data(ttl=900, show_spinner=False)
 def get_matches_today(limit: int = 8):
     today = datetime.utcnow().date().isoformat()
@@ -1522,6 +2502,172 @@ def get_matches_today(limit: int = 8):
             "utc_datetime": parse_match_datetime(match.get("utcDate") or ""),
             "venue": match.get("venue") or match.get("stadium") or "N/A",
         })
+    return results
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def extract_match_time(datetime_str: str) -> str:
+    """Extract a short HH:MM time from various ISO datetime strings used by providers.
+
+    Returns '--:--' when parsing fails or input is empty.
+    """
+    if not datetime_str:
+        return "--:--"
+    try:
+        # if it's already a datetime
+        if isinstance(datetime_str, datetime):
+            return datetime_str.strftime("%H:%M")
+        s = str(datetime_str)
+        # SportMonks sometimes supplies 'Z' suffix, convert to +00:00 for fromisoformat
+        if s.endswith('Z'):
+            s = s[:-1] + '+00:00'
+        # Some providers include space before timezone like '2026-05-24 18:30:00+00:00'
+        try:
+            dt = datetime.fromisoformat(s)
+        except Exception:
+            # try common variations
+            s2 = s.replace(' ', 'T')
+            dt = datetime.fromisoformat(s2)
+        return dt.strftime("%H:%M")
+    except Exception:
+        return "--:--"
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def get_matches_tomorrow(limit: int = 10):
+    """Récupère et normalise jusqu'à `limit` matchs prévus pour demain depuis les API.
+
+    Strategy: try SportMonks fixtures first, fallback to Football-Data, then demo cache.
+    Returned list items mirror get_matches_today with added 'match_time' (HH:MM) and
+    'utc_datetime' (human-readable) fields.
+    """
+    tomorrow = (datetime.utcnow().date() + timedelta(days=1)).isoformat()
+    data = None
+    raw_matches = []
+
+    # Try SportMonks fixtures first
+    try:
+        sm = sportmonks_get('/fixtures', params={'from': tomorrow, 'to': tomorrow})
+        if sm and isinstance(sm, dict) and sm.get('data'):
+            raw_matches = sm.get('data')[:limit]
+    except Exception:
+        raw_matches = []
+
+    # Fallback to Football-Data
+    if not raw_matches:
+        try:
+            data = safe_get_json(f"{FD_BASE}/matches", {"dateFrom": tomorrow, "dateTo": tomorrow})
+            raw_matches = data.get('matches', []) if isinstance(data, dict) else []
+        except Exception:
+            raw_matches = []
+
+    # Demo cache fallback
+    if not data or not raw_matches:
+        if _allow_demo:
+            demo = cache_read('demo_matches')
+            if not demo:
+                try:
+                    p = CACHE_DIR / 'demo_matches.json'
+                    if p.exists():
+                        with p.open('r', encoding='utf8') as f:
+                            demo = json.load(f)
+                except Exception:
+                    demo = None
+            if demo:
+                demo_list = demo[:limit]
+                results = []
+                for match in demo_list:
+                    utc_raw = match.get('utc_datetime') or match.get('date') or ''
+                    results.append({
+                        "home_id": match.get('home_id'),
+                        "away_id": match.get('away_id'),
+                        "home_name": match.get('home_name'),
+                        "away_name": match.get('away_name'),
+                        "home_logo": match.get('home_logo'),
+                        "away_logo": match.get('away_logo'),
+                        "competition_label": match.get('competition_label'),
+                        "competition_id": match.get('competition_id'),
+                        "competition_name": match.get('competition_name'),
+                        "competition_area": match.get('competition_area'),
+                        "competition_flag": match.get('competition_flag'),
+                        "status": match.get('status') or 'NS',
+                        "utc_datetime": parse_match_datetime(utc_raw),
+                        "match_time": extract_match_time(utc_raw),
+                        "venue": match.get('venue') or 'N/A',
+                    })
+                return results
+        return []
+
+    # Normalize provider data into common shape
+    results = []
+    for match in raw_matches[:limit]:
+        try:
+            # Competition
+            comp = match.get('competition') or match.get('league') or {}
+            comp_area = comp.get('area', {}) if isinstance(comp, dict) else {}
+            comp_obj = {
+                "id": comp.get('id') if isinstance(comp, dict) else comp.get('code') if isinstance(comp, dict) else None,
+                "name": comp.get('name') if isinstance(comp, dict) else comp.get('competition_name') if isinstance(comp, dict) else '',
+                "area": comp_area.get('name') if isinstance(comp_area, dict) else '',
+                "area_code": comp_area.get('code') if isinstance(comp_area, dict) else '',
+                "code": comp.get('code') if isinstance(comp, dict) else None,
+            }
+            comp_label = format_competition_label(comp_obj)
+            comp_id = comp_obj.get('id') or comp_obj.get('code')
+
+            # Teams (handle different provider shapes)
+            home = match.get('homeTeam') or match.get('home') or match.get('localTeam') or {}
+            away = match.get('awayTeam') or match.get('away') or match.get('visitorTeam') or {}
+            home_name = (home.get('name') if isinstance(home, dict) else home) or match.get('home_name') or 'Domicile'
+            away_name = (away.get('name') if isinstance(away, dict) else away) or match.get('away_name') or 'Extérieur'
+
+            # team logos via competition teams lookup if possible
+            team_logos = {}
+            if comp_id:
+                try:
+                    comp_teams = get_teams_for_competition(comp_id)
+                    team_logos = {t.get('name'): t.get('crestUrl') for t in comp_teams}
+                except Exception:
+                    team_logos = {}
+
+            # Datetime raw extraction: try common fields
+            utc_raw = ''
+            # football-data
+            utc_raw = match.get('utcDate') or ''
+            # sportmonks style
+            if not utc_raw:
+                try:
+                    if match.get('time') and isinstance(match.get('time'), dict):
+                        utc_raw = match.get('time').get('starting_at') or ''
+                except Exception:
+                    utc_raw = utc_raw or ''
+            # fallback fields
+            if not utc_raw:
+                utc_raw = match.get('date') or match.get('match_date') or ''
+
+            utc_human = parse_match_datetime(utc_raw) if utc_raw else ''
+            match_time = extract_match_time(utc_raw)
+
+            results.append({
+                "home_id": (home.get('id') if isinstance(home, dict) else None) or match.get('home_id'),
+                "away_id": (away.get('id') if isinstance(away, dict) else None) or match.get('away_id'),
+                "home_name": home_name,
+                "away_name": away_name,
+                "home_logo": team_logos.get(home_name),
+                "away_logo": team_logos.get(away_name),
+                "competition_label": comp_label,
+                "competition_id": comp_id,
+                "competition_name": comp_obj.get('name'),
+                "competition_area": comp_obj.get('area'),
+                "competition_flag": country_code_to_emoji(comp_obj.get('area_code') or ""),
+                "status": match.get('status') or match.get('time', {}).get('status') if isinstance(match.get('time'), dict) else 'NS',
+                "utc_datetime": utc_human,
+                "match_time": match_time,
+                "venue": match.get('venue') or match.get('stadium') or 'N/A',
+            })
+        except Exception:
+            continue
+
     return results
 
 
@@ -1803,7 +2949,7 @@ def check_api_connectivity():
 
 def build_recommendation_badge(reco):
     if reco == 'SAFE':
-        return '🟢 SAFE'
+        return '��� SAFE'
     if reco == 'MEDIUM':
         return '🟡 MEDIUM'
     return '🔴 RISKY'
@@ -1819,6 +2965,37 @@ def build_risk_label(score):
 
 def format_match_card(match, analysis):
     return f"<div class='match-card'><div class='card-badge'>⚡ {match['competition_name']} — {match['competition_area']}</div><div style='display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;'><div><strong>{match['home_name']}</strong><br><span style='color:#64748b;font-size:13px'>{match['utc_datetime']}</span></div><div style='text-align:center'><span style='font-size:12px;color:#64748b'>VS</span><br><strong style='font-size:18px'>{match['away_name']}</strong></div><div style='text-align:right'><span style='font-size:12px;color:#64748b'>{match['status']}</span><br><span style='font-size:12px;color:#475569'>{match['venue']}</span></div></div><div class='stat-grid'><div class='stat-item'><div class='stat-label'>Over 2.5</div><div class='stat-value'>{analysis['thresholds'][2.5]:.1f}%</div></div><div class='stat-item'><div class='stat-label'>BTTS</div><div class='stat-value'>{analysis['btts_prob']:.1f}%</div></div><div class='stat-item'><div class='stat-label'>Confidence</div><div class='stat-value'>{analysis['confidence']}%</div></div><div class='stat-item'><div class='stat-label'>Recommandation</div><div class='stat-value'>{build_recommendation_badge(analysis['recommendation'])}</div></div></div></div>"
+
+
+def format_match_time(match):
+    """Return a consistent time string for a match.
+    If the match is live and has a minute, return minute (e.g. "45'").
+    Otherwise try to parse and format the match start datetime (UTC).
+    Falls back to raw fields if parsing fails.
+    """
+    # live minute
+    try:
+        minute = (match.get('time') or {}).get('minute') if match.get('time') else match.get('minute')
+        if minute is not None and minute != '':
+            try:
+                return f"{int(minute)}'"
+            except Exception:
+                return str(minute)
+    except Exception:
+        pass
+
+    # starting datetime fields
+    utc = match.get('utc_datetime') or (match.get('time') or {}).get('starting_at') if match.get('time') else match.get('date') or match.get('match_date')
+    if not utc:
+        return 'N/A'
+    try:
+        s = str(utc)
+        if s.endswith('Z'):
+            s = s[:-1]
+        dt = datetime.fromisoformat(s)
+        return dt.strftime("%Y-%m-%d %H:%M UTC")
+    except Exception:
+        return utc
 
 
 def fetch_image_bytes(url: str, timeout: int = 6) -> Optional[bytes]:
@@ -2043,197 +3220,592 @@ def generate_prediction_pdf(home_name: str, away_name: str, home_logo_url: Optio
 # UI INPUT
 # -----------------------------------
 
-def country_code_to_emoji(code: str):
-    if not code or len(code) != 2:
-        return ""
-    try:
-        return chr(ord(code[0].upper()) + 127397) + chr(ord(code[1].upper()) + 127397)
-    except Exception:
-        return ""
+# -----------------------------------
+# UI INPUT - MAIN PAGE STRUCTURE
+# -----------------------------------
 
+# ===== HEADER PRINCIPAL =====
+st.markdown("""
+<div class="app-container">
+    <div class="app-header">
+        <div class="logo">⚽</div>
+        <div>
+            <div class="title">Football Prediction AI - Live Analysis</div>
+            <div class="subtitle">Analyse en temps réel, prédictions IA, statistiques détaillées</div>
+        </div>
+    </div>
+</div>
+""", unsafe_allow_html=True)
 
-def format_competition_label(comp):
-    area = comp.get("area") or ""
-    area_code = comp.get("area_code") or ""
-    flag = country_code_to_emoji(area_code) if isinstance(area_code, str) and len(area_code) == 2 else ""
-    name = comp.get("name") or ""
-    if area:
-        return f"{flag} {name} — {area}"
-    return f"{flag} {name}"
+# ===== CHARGEMENT DATA AVANT AFFICHAGE =====
+st.markdown(f"<div class='premium-header'><div class='premium-title'>🌍 COUVERTURE MONDIALE FOOTBALL</div><div class='premium-sub'>Matchs en direct, prédictions IA et analyses en temps réel</div></div>", unsafe_allow_html=True)
 
-
-def get_competition_summary(comp):
-    return comp.get("area") or comp.get("code") or "International"
-
-competitions = get_competitions_fd()
-comp_display_list = []
+# Load competitions from all providers and merge (SportMonks + Football-Data)
 comp_map = {}
-for comp in competitions:
+comp_display_list = []
+try:
+    sm_comps = get_competitions_sm() or []
+except Exception:
+    sm_comps = []
+try:
+    fd_comps = get_competitions_fd() or []
+except Exception:
+    fd_comps = []
+
+# merge by (name, area) lowercased to avoid duplicates
+seen = set()
+merged = []
+for src in (sm_comps, fd_comps):
+    for c in (src or []):
+        try:
+            name = (c.get('name') or c.get('competition_name') or '').strip()
+            area = (c.get('area') or c.get('area_name') or c.get('country') or '').strip()
+            key = (name.lower(), area.lower())
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(c)
+        except Exception:
+            continue
+
+# Fallback: if still empty, use get_competitions_fd() result
+if not merged:
+    merged = fd_comps or sm_comps or []
+# Static competitions fallback (comprehensive list) - ensures UI shows competitions even if APIs fail
+STATIC_COMPETITIONS = [
+    {"id": "PL", "name": "Premier League", "area": "England", "area_code": "GB"},
+    {"id": "PD", "name": "La Liga", "area": "Spain", "area_code": "ES"},
+    {"id": "SA", "name": "Serie A", "area": "Italy", "area_code": "IT"},
+    {"id": "BL1", "name": "Bundesliga", "area": "Germany", "area_code": "DE"},
+    {"id": "FL1", "name": "Ligue 1", "area": "France", "area_code": "FR"},
+    {"id": "MLS", "name": "Major League Soccer", "area": "USA", "area_code": "US"},
+    {"id": "BRA1", "name": "Campeonato Brasileiro Série A", "area": "Brazil", "area_code": "BR"},
+    {"id": "ARG1", "name": "Primera División", "area": "Argentina", "area_code": "AR"},
+    {"id": "POR", "name": "Primeira Liga", "area": "Portugal", "area_code": "PT"},
+    {"id": "NED", "name": "Eredivisie", "area": "Netherlands", "area_code": "NL"},
+    {"id": "J1", "name": "J1 League", "area": "Japan", "area_code": "JP"},
+    {"id": "KLEAGUE", "name": "K League 1", "area": "Korea Republic", "area_code": "KR"},
+    {"id": "AUS", "name": "A-League", "area": "Australia", "area_code": "AU"},
+    {"id": "SAU", "name": "Saudi Pro League", "area": "Saudi Arabia", "area_code": "SA"},
+    {"id": "MEX", "name": "Liga MX", "area": "Mexico", "area_code": "MX"},
+    {"id": "CL", "name": "CONMEBOL Libertadores", "area": "South America", "area_code": "SA"},
+    {"id": "UEL", "name": "UEFA Europa League", "area": "Europe", "area_code": "EU"},
+    {"id": "UCL", "name": "UEFA Champions League", "area": "Europe", "area_code": "EU"},
+    {"id": "AFCCL", "name": "CAF Champions League", "area": "Africa", "area_code": "AF"},
+    {"id": "CONCACAF", "name": "CONCACAF Champions League", "area": "CONCACAF", "area_code": "NA"},
+]
+
+# If merged is empty, populate from static fallback
+if not merged:
+    merged = STATIC_COMPETITIONS[:]
+else:
+    # ensure static competitions are present as fallback (dedupe)
+    for c in STATIC_COMPETITIONS:
+        try:
+            name = (c.get('name') or '').strip()
+            area = (c.get('area') or '').strip()
+            key = (name.lower(), area.lower())
+            if key not in seen:
+                merged.append(c)
+                seen.add(key)
+        except Exception:
+            continue
+
+for comp in merged:
     display = format_competition_label(comp)
     comp_display_list.append(display)
     comp_map[display] = comp
-comp_display_list = sorted(comp_display_list)
-# Insert a default placeholder at top for better UX
+
+comp_display_list = sorted(set(comp_display_list))
 default_placeholder = "🏆 Sélectionnez une compétition"
 if default_placeholder not in comp_display_list:
     comp_display_list.insert(0, default_placeholder)
     comp_map[default_placeholder] = {}
 
-matches_today = get_matches_today(limit=8)
-if matches_today:
+# Load matches DATA
+matches_today = get_matches_today(limit=12)
+matches_tomorrow = get_matches_tomorrow(limit=10)  # NEW: Get tomorrow's matches
+all_live = get_all_live_matches(limit=40)
+live_pred_cards = build_predictions_for_matches(all_live, max_items=12) if all_live else []
+# If no live matches, show info early (avoids trailing else placement issues)
+if not all_live:
+    st.info("Aucun match en direct actuellement.")
+
+# ===== DISPLAY LIVE MATCHES FIRST =====
+if all_live:
     st.markdown("<div class='glass-card'>", unsafe_allow_html=True)
-    st.markdown("<div class='analysis-header'><div><div class='title'>🔥 MATCHS DU JOUR</div><div class='subtitle'>Découvre les rencontres disponibles aujourd'hui avec analyse rapide et remplissage automatique.</div></div></div>", unsafe_allow_html=True)
-    for index, match in enumerate(matches_today):
-        cols = st.columns([1, 5, 1])
-        with cols[0]:
-            if match.get('home_logo'):
-                st.image(match['home_logo'], width=60)
-            else:
-                st.write(" ")
-        with cols[1]:
-            st.markdown(f"<div class='match-card'><div class='card-badge'>🏟️ {match['competition_label']}</div><div style='display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap'><div><strong>{match['home_name']}</strong><br><span style='font-size:12px;color:#475569'>{match['utc_datetime']} · {match['venue']}</span></div><div style='text-align:center'><strong style='font-size:18px'>VS</strong><br><span style='font-size:12px;color:#64748b'>{match['status']}</span></div><div style='text-align:right'><strong>{match['away_name']}</strong><br><span style='font-size:12px;color:#475569'>{match['competition_area']}</span></div></div></div>", unsafe_allow_html=True)
-        with cols[2]:
-            if st.button("⚡ Analyse Rapide", key=f"quick_fill_{index}"):
-                st.session_state['home_comp_choice'] = match['competition_label']
-                st.session_state['away_comp_choice'] = match['competition_label']
-                st.session_state['home_team_choice'] = match['home_name']
-                st.session_state['away_team_choice'] = match['away_name']
-                st.experimental_rerun()
-    st.markdown("</div>", unsafe_allow_html=True)
-
-    # --- LIVE MATCHES SECTION (appears before predictions) ---
-    live_matches = []
-    try:
-        # try SportMonks live first
-        lm = get_live_fixtures_sm(limit=8)
-        if lm:
-            live_matches = lm
-    except Exception:
-        live_matches = []
-
-    # fallback to football-data.org live matches
-    if not live_matches:
+    st.markdown("<div class='analysis-header'><div><div class='title' style='color:#ef4444'>🔴 MATCHS EN DIRECT MAINTENANT</div><div class='subtitle'>Suivez les rencontres en temps réel avec statistiques live et IA</div></div></div>", unsafe_allow_html=True)
+    
+    # Auto-refresh toggle
+    col1, col2 = st.columns([1, 3])
+    with col1:
         try:
-            data_live = safe_get_json(f"{FD_BASE}/matches", {"status": "LIVE"})
-            if isinstance(data_live, dict):
-                raw_live = data_live.get('matches', [])
-                live_matches = raw_live[:8]
-        except Exception:
-            live_matches = []
-
-    if live_matches:
-        st.markdown("<div class='glass-card'>", unsafe_allow_html=True)
-        st.markdown("<div class='analysis-header'><div><div class='title' style='color:#ef4444'>🔴 LIVE MATCHES</div><div class='subtitle'>Suivez les rencontres en direct et leurs événements clés.</div></div></div>", unsafe_allow_html=True)
-        # Auto-refresh controls for live data
-        try:
-            auto_refresh = st.checkbox('Auto-refresh LIVE (safe polling)', value=True, key='live_auto_refresh')
-            interval = st.slider('Refresh interval (seconds)', min_value=15, max_value=300, value=30, step=5, key='live_refresh_interval')
+            auto_refresh = st.checkbox('Auto-refresh', value=True, key='live_auto_refresh_top')
         except Exception:
             auto_refresh = True
-            interval = 30
+        # persist to session_state for other parts of the UI
+        try:
+            st.session_state['auto_refresh'] = bool(auto_refresh)
+            st.session_state['refresh_interval'] = 30
+        except Exception:
+            pass
+    with col2:
         if auto_refresh:
             try:
-                start_live_updater(interval_sec=interval)
+                start_live_updater(interval_sec=30)
             except Exception:
                 pass
-        # show last update
-        try:
-            if _LIVE_LAST_RUN:
-                st.markdown(f"<div style='font-size:12px;color:#64748b'>Dernière mise à jour: {_LIVE_LAST_RUN.strftime('%H:%M:%S UTC')}</div>", unsafe_allow_html=True)
-        except Exception:
-            pass
-        for i, lm in enumerate(live_matches):
-            # normalize fields for sportmonks vs football-data
+            # inject a non-blocking page reload after interval to keep UI fresh
             try:
-                if isinstance(lm, dict) and lm.get('score') is None and lm.get('time') is None and lm.get('fixture_id'):
-                    # sportmonks structure
-                    home_name = lm.get('localTeam', {}).get('data', {}).get('name') if lm.get('localTeam') else lm.get('localteam', {}).get('name')
-                    away_name = lm.get('visitorTeam', {}).get('data', {}).get('name') if lm.get('visitorTeam') else lm.get('visitorteam', {}).get('name')
-                    status = lm.get('status') or 'LIVE'
-                    minute = lm.get('time', {}).get('minute') if lm.get('time') else ''
-                    score_home = lm.get('scores', {}).get('localteam_score') if lm.get('scores') else lm.get('score', {}).get('fullTime', {}).get('home')
-                    score_away = lm.get('scores', {}).get('visitorteam_score') if lm.get('scores') else lm.get('score', {}).get('fullTime', {}).get('away')
-                    comp = lm.get('league', {}).get('data', {}).get('name') if lm.get('league') else lm.get('competition', {}).get('name')
-                else:
-                    # football-data structure
-                    home_name = lm.get('homeTeam', {}).get('name') or lm.get('home_name')
-                    away_name = lm.get('awayTeam', {}).get('name') or lm.get('away_name')
-                    status = lm.get('status') or 'LIVE'
-                    minute = lm.get('minute') or ''
-                    score_home = lm.get('score', {}).get('fullTime', {}).get('home')
-                    score_away = lm.get('score', {}).get('fullTime', {}).get('away')
-                    comp = lm.get('competition', {}).get('name') or lm.get('competition_name')
+                st.markdown(f"<script>setTimeout(()=>location.reload(), {30 * 1000});</script>", unsafe_allow_html=True)
             except Exception:
-                continue
+                pass
 
-            badge = '<span class="card-badge pill-red">LIVE</span>'
-            st.markdown(f"<div class='match-card' style='border-left:4px solid #ef4444'><div style='display:flex;justify-content:space-between;align-items:center'><div><strong>{home_name}</strong> vs <strong>{away_name}</strong><br><span style='font-size:12px;color:#64748b'>{comp} · {status} {minute}</span></div><div style='text-align:right'>{badge}<br><div style='font-size:20px;font-weight:800'>{score_home or 0}-{score_away or 0}</div></div></div></div>", unsafe_allow_html=True)
-        st.markdown("</div>", unsafe_allow_html=True)
-        # inject JS auto-refresh if user enabled sidebar auto-refresh (non-blocking)
+    # Display live matches
+    for i, lm in enumerate(all_live[:8]):
         try:
-            if st.session_state.get('auto_refresh'):
-                interval_js = max(15, int(st.session_state.get('refresh_interval', 30)))
-                st.markdown(f"<script>setTimeout(()=>location.reload(), {interval_js * 1000});</script>", unsafe_allow_html=True)
-        except Exception:
-            pass
+            meta = format_live_meta(lm)
+            home_name = meta['home_name']
+            away_name = meta['away_name']
+            comp = meta['competition'] or 'Compétition'
+            minute_display = meta['minute_str']
+            score_h = meta['score_h'] or 0
+            score_a = meta['score_a'] or 0
 
-    # --- POPULAR MATCHES SECTION ---
-    popular_leagues = ['Premier League', 'La Liga', 'Serie A', 'Bundesliga', 'Ligue 1']
-    st.markdown(SKELETON_CSS, unsafe_allow_html=True)
-    popular_matches = []
+            # Stakes detection
+            stakes_info = detect_match_stakes(home_name, away_name, comp)
+
+            # attempt to fetch live stats for a better domination bar
+            dom_width = 50
+            try:
+                fid = meta.get('raw', {}).get('id') or meta.get('raw', {}).get('fixture_id')
+                if fid:
+                    ls = get_live_stats_for_fixture(fid)
+                    interp = interpret_live_stats(ls, home_name, away_name) if ls else None
+                    if interp and interp.get('domination'):
+                        dom_width = int(interp.get('domination', {}).get('home', 50))
+            except Exception:
+                dom_width = 50
+
+            match_html = f"""
+            <div class='match-card' style='border-left:5px solid #ef4444;background:rgba(239,68,68,0.05);padding:14px;border-radius:10px;margin-bottom:12px'>
+                <div style='display:flex;justify-content:space-between;align-items:flex-start'>
+                    <div style='flex:1'>
+                        <div style='display:flex;align-items:center;gap:10px;margin-bottom:6px'>
+                            <div class='live-badge'>🔴 LIVE</div>
+                            <div style='font-size:12px;color:#64748b;font-weight:600'>{comp}</div>
+                            <div style='font-size:11px;color:#94a3b8'>{stakes_info['description']}</div>
+                        </div>
+                        <div style='font-size:16px;font-weight:700;margin-bottom:6px'>{home_name} vs {away_name}</div>
+                        <div class='minute-pill'>{minute_display}</div>
+                    </div>
+                    <div style='text-align:right;min-width:120px'>
+                        <div class='live-score'>{score_h}-{score_a}</div>
+                        <div style='font-size:11px;color:#64748b'>SCORE</div>
+                    </div>
+                </div>
+                <div style='margin-top:12px'>
+                    <div style='font-size:12px;color:#475569;margin-bottom:8px'>Domination</div>
+                    <div class='dom-bar'><div class='dom-bar-inner' style='width:{dom_width}%'></div></div>
+                </div>
+            </div>
+            """
+            st.markdown(match_html, unsafe_allow_html=True)
+            
+            # Live detail button
+            if lm.get('raw'):
+                if st.button('📊 Voir Analyse Détaillée', key=f'live_detail_btn_{i}'):
+                    with st.spinner('Chargement des statistiques live...'):
+                        fixture_id = lm.get('id') or lm.get('raw', {}).get('id')
+                        if fixture_id:
+                            live_stats = get_live_stats_for_fixture(fixture_id)
+                            interp = interpret_live_stats(live_stats, home_name, away_name)
+                            
+                            # Possession bar
+                            dom = interp.get('domination', {'home': 50, 'away': 50})
+                            st.markdown(f"""
+                            <div style='margin:12px 0'>
+                                <div style='font-size:13px;color:#475569;font-weight:600;margin-bottom:6px'>
+                                    Domination du jeu - {home_name} {dom['home']}% vs {away_name} {dom['away']}%
+                                </div>
+                                <div style='display:flex;gap:4px;height:8px;border-radius:4px;overflow:hidden;background:#e2e8f0'>
+                                    <div style='width:{dom['home']}%;background:#ef4444'></div>
+                                    <div style='width:{dom['away']}%;background:#3b82f6'></div>
+                                </div>
+                            </div>
+                            """, unsafe_allow_html=True)
+                            
+                            # Stats table (extended)
+                            st.markdown("<div style='font-weight:600;margin:12px 0 8px'>Statistiques Clés</div>", unsafe_allow_html=True)
+                            s = live_stats or {}
+                            def stat_pair(key):
+                                try:
+                                    v = s.get(key) or {}
+                                    return f"{v.get('home', 0)} - {v.get('away', 0)}"
+                                except Exception:
+                                    return "0 - 0"
+
+                            # Primary row
+                            cols = st.columns(4)
+                            cols[0].metric('Tirs cadrés', stat_pair('shots_on_target'))
+                            cols[1].metric('Tirs', stat_pair('shots'))
+                            cols[2].metric('Corners', stat_pair('corners'))
+                            cols[3].metric('Fautes', stat_pair('fouls'))
+
+                            # Secondary row
+                            cols2 = st.columns(4)
+                            # possession often stored as percentages
+                            try:
+                                ph = (s.get('possession') or {}).get('home') or (s.get('possession_percentage') or {}).get('home') or 0
+                                pa = (s.get('possession') or {}).get('away') or (s.get('possession_percentage') or {}).get('away') or 0
+                                cols2[0].metric('Possession', f"{int(ph)}% - {int(pa)}%")
+                            except Exception:
+                                cols2[0].metric('Possession', "N/A")
+                            # xG if available
+                            try:
+                                xgh = (s.get('xg') or {}).get('home') or (s.get('expected_goals') or {}).get('home') or 0
+                                xga = (s.get('xg') or {}).get('away') or (s.get('expected_goals') or {}).get('away') or 0
+                                cols2[1].metric('xG (est.)', f"{float(xgh):.2f} - {float(xga):.2f}")
+                            except Exception:
+                                cols2[1].metric('xG (est.)', "N/A")
+                            cols2[2].metric('Cartons jaunes', stat_pair('yellow'))
+                            cols2[3].metric('Cartons rouges', stat_pair('red'))
+
+                            # Tertiary row
+                            cols3 = st.columns(4)
+                            cols3[0].metric('Hors-jeu', stat_pair('offsides'))
+                            # pass accuracy sometimes under 'pass_accuracy' or 'passing_accuracy'
+                            try:
+                                ph = (s.get('pass_accuracy') or {}).get('home') or (s.get('passing_accuracy') or {}).get('home') or 0
+                                pa = (s.get('pass_accuracy') or {}).get('away') or (s.get('passing_accuracy') or {}).get('away') or 0
+                                cols3[1].metric('Précision passes', f"{ph}% - {pa}%")
+                            except Exception:
+                                cols3[1].metric('Précision passes', 'N/A')
+                            # fallback display for other stats
+                            cols3[2].metric('Tirs cadrés (total)', stat_pair('shots_on_target'))
+                            cols3[3].metric('Corners (total)', stat_pair('corners'))
+
+                            # Interpretations
+                            if interp.get('texts'):
+                                st.markdown("<div style='font-weight:600;margin:12px 0 8px'>Analyse IA</div>", unsafe_allow_html=True)
+                                for txt in interp.get('texts', [])[:3]:
+                                    st.write(f"→ {txt}")
+        except Exception as e:
+            api_log(f"Live match display error: {e}")
+            continue
+    
+    st.markdown("</div>", unsafe_allow_html=True)
+
+# ----- Additional important derbies from API (now: MATCHS DU LENDEMAIN) -----
+try:
+    tomorrow_date = (datetime.utcnow().date() + timedelta(days=1)).isoformat()
+    # Prefer SportMonks for tomorrow's fixtures, fallback to Football-Data query
+    all_today_fixtures = get_fixtures_sm(date_from=tomorrow_date, date_to=tomorrow_date, limit=500) or []
+    if not all_today_fixtures:
+        # football-data: try to fetch matches for tomorrow via API
+        try:
+            params = {"dateFrom": tomorrow_date, "dateTo": tomorrow_date}
+            fd_matches = safe_get_json(f"{FD_BASE}/matches", params)
+            if isinstance(fd_matches, dict):
+                all_today_fixtures = fd_matches.get('matches', [])
+        except Exception:
+            all_today_fixtures = []
+except Exception:
+    all_today_fixtures = []
+
+derbies = [
+    {"league": "Premier League", "keywords": ["manchester united", "liverpool"], "label": "DERBY - MANCHESTER"},
+    {"league": "La Liga", "keywords": ["real madrid", "barcelona"], "label": "DERBY - MADRID"},
+    {"league": "Serie A", "keywords": ["juventus", "milan", "ac milan"], "label": "DERBY - MILAN"},
+]
+
+found = []
+for d in derbies:
+    for f in all_today_fixtures:
+        try:
+            hn = (f.get('home_name') or (f.get('localTeam') or {}).get('data', {}).get('name') or '').lower()
+            an = (f.get('away_name') or (f.get('visitorTeam') or {}).get('data', {}).get('name') or '').lower()
+            # check both teams present among keywords
+            if any(k in hn for k in d['keywords']) and any(k in an for k in d['keywords']):
+                if f not in found:
+                    found.append((d['label'], f))
+                    break
+        except Exception:
+            continue
+
+if found:
+    st.markdown("<div class='glass-card'>", unsafe_allow_html=True)
+    # Header: clearly indicate these are tomorrow's derbies and come from the API
+    st.markdown("<div class='analysis-header'><div><div class='title' style='color:#f59e0b'>🔜 MATCHS DU LENDEMAIN — DERBIES</div><div class='subtitle'>Matches du lendemain fournis par l'API</div></div></div>", unsafe_allow_html=True)
+    for label, match in found:
+        try:
+            home = match.get('home_name') or (match.get('localTeam') or {}).get('data', {}).get('name') or 'Domicile'
+            away = match.get('away_name') or (match.get('visitorTeam') or {}).get('data', {}).get('name') or 'Extérieur'
+            comp = match.get('competition_label') or (match.get('league') or {}).get('data', {}).get('name') or match.get('competition', {}).get('name') or 'Compétition'
+            utc = match.get('utc_datetime') or match.get('time', {}).get('starting_at') if match.get('time') else match.get('date') or 'N/A'
+            venue = match.get('venue') or 'Stade'
+            status = match.get('status') or 'NS'
+
+            derby_html = f"""
+            <div class='match-card' style='padding:14px;border-radius:10px;background:linear-gradient(135deg, rgba(255,244,229,0.6), rgba(255,244,229,0.3));margin-bottom:12px;border:1px solid #ffedd5'>
+                <div style='display:flex;gap:12px;margin-bottom:8px'>
+                    <div style='flex:1'>
+                        <div style='display:flex;align-items:center;gap:8px;margin-bottom:6px'>
+                            <span style='font-size:12px;background:#fb923c;color:white;padding:2px 8px;border-radius:4px;font-weight:700'>🔥 {label}</span>
+                            <span style='font-size:11px;color:#64748b'>🏆 {comp}</span>
+                        </div>
+                        <div style='font-size:15px;font-weight:800'>{home} vs {away}</div>
+                        <div style='font-size:12px;color:#64748b;margin-top:4px'>
+                            🕐 {utc} | 🏟️ {venue}
+                        </div>
+                    </div>
+                    <div style='text-align:right;min-width:100px'>
+                        <div style='font-size:13px;color:#64748b;font-weight:600;margin-bottom:4px'>{status}</div>
+                        <button style='background:#fb923c;color:white;border:none;padding:8px 12px;border-radius:6px;cursor:pointer;font-weight:700;font-size:12px'>Analyser</button>
+                    </div>
+                </div>
+            </div>
+            """
+            st.markdown(derby_html, unsafe_allow_html=True)
+            # quick analyze button
+            if st.button('Analyser ce match →', key=f'derby_analyze_{label}'):
+                st.session_state['home_comp_choice'] = comp
+                st.session_state['away_comp_choice'] = comp
+                st.session_state['home_team_choice'] = home
+                st.session_state['away_team_choice'] = away
+                st.session_state['trigger_analyze'] = True
+                st.rerun()
+        except Exception:
+            continue
+    st.markdown("</div>", unsafe_allow_html=True)
+
+# ----- Compact live-now section for other championships -----
+try:
+    live_now = get_live_fixtures_sm(limit=20) or []
+except Exception:
+    live_now = []
+
+if not live_now:
     try:
-        # attempt SportMonks fetch for today's fixtures and filter by league name
-        today = datetime.utcnow().date().isoformat()
-        for league in popular_leagues:
-            try:
-                res = get_fixtures_sm(date_from=today, date_to=today, limit=50)
-                if res:
-                    # filter by league name if present in fixture
-                    for r in res:
-                        lname = (r.get('league', {}).get('data', {}).get('name') or r.get('competition', {}).get('name') or '').lower()
-                        if league.lower() in lname:
-                            popular_matches.append(r)
-                    # keep per-league cap
-                    popular_matches = popular_matches[:12]
-            except Exception:
-                continue
+        data_live = safe_get_json(f"{FD_BASE}/matches", {"status": "LIVE"})
+        if isinstance(data_live, dict):
+            live_now = data_live.get('matches', [])[:20]
     except Exception:
-        popular_matches = []
+        live_now = []
 
-    # FD fallback: search today's matches and filter by competition name
-    if not popular_matches:
+if live_now:
+    st.markdown("<div class='glass-card'>", unsafe_allow_html=True)
+    st.markdown("<div class='analysis-header'><div><div class='title' style='color:#ef4444'>🔴 MATCHS EN DIRECT MAINTENANT</div><div class='subtitle'>Matchs en direct d'autres championnats</div></div></div>", unsafe_allow_html=True)
+    for lm in live_now[:12]:
         try:
-            all_today = matches_today or get_matches_today(limit=40)
-            for m in all_today:
-                comp = (m.get('competition_label') or m.get('competition', {}).get('name') or '').lower()
-                for league in popular_leagues:
-                    if league.lower() in comp:
-                        popular_matches.append(m)
-                        break
-            popular_matches = popular_matches[:12]
+            home = lm.get('home_name') or (lm.get('localTeam') or {}).get('data', {}).get('name') or lm.get('homeTeam', {}).get('name')
+            away = lm.get('away_name') or (lm.get('visitorTeam') or {}).get('data', {}).get('name') or lm.get('awayTeam', {}).get('name')
+            comp = (lm.get('competition_label') or (lm.get('league') or {}).get('data', {}).get('name') or lm.get('competition', {}).get('name')) or 'Compétition'
+            formatted_time = format_match_time(lm)
+            score_h = (lm.get('scores') or {}).get('localteam_score') if lm.get('scores') else (lm.get('score') or {}).get('fullTime', {}).get('home')
+            score_a = (lm.get('scores') or {}).get('visitorteam_score') if lm.get('scores') else (lm.get('score') or {}).get('fullTime', {}).get('away')
+            st.markdown(f"<div class='match-card'><div style='display:flex;justify-content:space-between;align-items:center'><div><strong>{home}</strong> vs <strong>{away}</strong><br><span style='font-size:12px;color:#64748b'>{comp} · {formatted_time}</span></div><div style='text-align:right'><div style='font-size:18px;font-weight:800'>{score_h or 0}-{score_a or 0}</div></div></div></div>", unsafe_allow_html=True)
         except Exception:
-            popular_matches = []
+            continue
+    st.markdown("</div>", unsafe_allow_html=True)
 
-    if not popular_matches:
-        # show skeleton placeholders when no data (or still loading)
-        st.markdown("<div class='glass-card'>", unsafe_allow_html=True)
-        st.markdown("<div class='analysis-header'><div><div class='title'>⭐ MATCHS POPULAIRES DU JOUR</div><div class='subtitle'>Les rencontres des championnats les plus suivis.</div></div></div>", unsafe_allow_html=True)
-        st.markdown("<div class='skeleton-row'>" + "".join(["<div class='skeleton-card'><div class='skeleton-line'></div><div class='skeleton-line short'></div></div>" for _ in range(4)]) + "</div>", unsafe_allow_html=True)
-        st.markdown("</div>", unsafe_allow_html=True)
-    else:
-        st.markdown("<div class='glass-card'>", unsafe_allow_html=True)
-        st.markdown("<div class='analysis-header'><div><div class='title'>⭐ MATCHS POPULAIRES DU JOUR</div><div class='subtitle'>Les rencontres des championnats les plus suivis.</div></div></div>", unsafe_allow_html=True)
-        for i, pm in enumerate(popular_matches):
-            # reuse match display layout from matches_today
-            try:
-                home = pm.get('home_name') or (pm.get('localTeam') or {}).get('data', {}).get('name')
-                away = pm.get('away_name') or (pm.get('visitorTeam') or {}).get('data', {}).get('name')
-                comp = pm.get('competition_label') or pm.get('league', {}).get('data', {}).get('name') or pm.get('competition', {}).get('name')
-                utc = pm.get('utc_datetime') or pm.get('time', {}).get('starting_at') if pm.get('time') else pm.get('date')
-            except Exception:
-                continue
-            st.markdown(f"<div class='match-card'><div class='card-badge'>🏆 {comp}</div><div style='display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap'><div><strong>{home}</strong><br><span style='font-size:12px;color:#475569'>{utc}</span></div><div style='text-align:center'><strong style='font-size:18px'>VS</strong></div><div style='text-align:right'><strong>{away}</strong></div></div></div>", unsafe_allow_html=True)
-        st.markdown("</div>", unsafe_allow_html=True)
+# ===== DISPLAY MATCHES TOMORROW =====
+if matches_tomorrow:
+    st.markdown("<div class='glass-card'>", unsafe_allow_html=True)
+    st.markdown("<div class='analysis-header'><div><div class='title' style='color:#3b82f6'>📅 10 MATCHS DU LENDEMAIN</div><div class='subtitle'>Fournis par l'API — Heure de début affichée</div></div></div>", unsafe_allow_html=True)
+
+    tomorrow_date_display = (datetime.utcnow().date() + timedelta(days=1)).strftime("%d/%m/%Y")
+    st.markdown(f"<div style='font-size:12px;color:#64748b;margin-bottom:12px'>📆 {tomorrow_date_display}</div>", unsafe_allow_html=True)
+
+    for index, match in enumerate(matches_tomorrow[:10]):
+        try:
+            home = match.get('home_name') or 'Domicile'
+            away = match.get('away_name') or 'Extérieur'
+            comp = match.get('competition_name') or 'Compétition'
+            comp_label = match.get('competition_label') or f"{comp} — {match.get('competition_area', '')}"
+
+            # Extract time properly
+            match_time = match.get('match_time') or extract_match_time(match.get('utc_datetime', ''))
+
+            home_logo = match.get('home_logo')
+            away_logo = match.get('away_logo')
+            venue = match.get('venue') or 'Stade'
+            status = "NS"  # Tomorrow matches are Not Started
+
+            tomorrow_html = f"""
+            <div class='match-card' style='padding:14px;border-radius:10px;background:linear-gradient(135deg, rgba(59,130,246,0.08), rgba(59,130,246,0.04));margin-bottom:12px;border:1px solid rgba(59,130,246,0.2)'>
+                <div style='display:flex;gap:12px;margin-bottom:8px'>
+                    <div style='flex:1'>
+                        <div style='display:flex;align-items:center;gap:8px;margin-bottom:6px'>
+                            <span style='font-size:12px;background:#3b82f6;color:white;padding:2px 8px;border-radius:4px;font-weight:600'>📅 DEMAIN</span>
+                            <span style='font-size:11px;color:#64748b'>🏆 {comp}</span>
+                        </div>
+                        <div style='font-size:15px;font-weight:700'>{home} vs {away}</div>
+                        <div style='font-size:12px;color:#64748b;margin-top:4px'>
+                            🕐 <strong>{match_time}</strong> | 🏟️ {venue}
+                        </div>
+                    </div>
+                    <div style='text-align:right;min-width:100px'>
+                        <div style='font-size:13px;color:#64748b;font-weight:600;margin-bottom:4px'>NS</div>
+                        <button style='background:#3b82f6;color:white;border:none;padding:8px 12px;border-radius:6px;cursor:pointer;font-weight:600;font-size:12px'>Analyser</button>
+                    </div>
+                </div>
+            </div>
+            """
+            st.markdown(tomorrow_html, unsafe_allow_html=True)
+
+            if st.button('Analyser ce match →', key=f'tomorrow_analyze_{index}'):
+                st.session_state['home_comp_choice'] = comp_label
+                st.session_state['away_comp_choice'] = comp_label
+                st.session_state['home_team_choice'] = home
+                st.session_state['away_team_choice'] = away
+                st.session_state['trigger_analyze'] = True
+                st.rerun()
+        except Exception as e:
+            api_log(f"Tomorrow match display error: {e}")
+            continue
+
+    st.markdown("</div>", unsafe_allow_html=True)
+    st.markdown("<hr>", unsafe_allow_html=True)
+
+# ===== DISPLAY MATCHES TODAY =====
+if matches_today:
+    st.markdown("<div class='glass-card'>", unsafe_allow_html=True)
+    st.markdown("<div class='analysis-header'><div><div class='title'>🔥 MATCHS IMPORTANTS D'AUJOURD'HUI</div><div class='subtitle'>Sélectionnez une rencontre pour une analyse détaillée</div></div></div>", unsafe_allow_html=True)
+
+    for index, match in enumerate(matches_today[:8]):
+        try:
+            home = match.get('home_name') or 'Domicile'
+            away = match.get('away_name') or 'Extérieur'
+            comp = match.get('competition_label') or 'Compétition'
+            formatted_time = format_match_time(match)
+            home_logo = match.get('home_logo')
+            away_logo = match.get('away_logo')
+            status = match.get('status') or 'NS'
+            venue = match.get('venue') or 'Stade'
+            
+            # Stakes
+            stakes_info = detect_match_stakes(home, away, comp)
+            
+            match_html = f"""
+            <div class='match-card' style='padding:14px;border-radius:10px;background:linear-gradient(135deg, rgba(226,232,240,0.5), rgba(226,232,240,0.3));margin-bottom:12px;border:1px solid #e2e8f0'>
+                <div style='display:flex;gap:12px;margin-bottom:8px'>
+                    <div style='flex:1'>
+                        <div style='display:flex;align-items:center;gap:8px;margin-bottom:6px'>
+                            <span style='font-size:12px;background:#0ea5a4;color:white;padding:2px 8px;border-radius:4px;font-weight:600'>{comp}</span>
+                            <span style='font-size:11px;color:#64748b'>{stakes_info['description']}</span>
+                        </div>
+                        <div style='font-size:15px;font-weight:700'>{home} vs {away}</div>
+                        <div style='font-size:12px;color:#64748b;margin-top:4px'>
+                            🕐 {formatted_time} | 🏟️ {venue}
+                        </div>
+                    </div>
+                    <div style='text-align:right;min-width:100px'>
+                        <div style='font-size:13px;color:#64748b;font-weight:600;margin-bottom:4px'>{status}</div>
+                        <button style='background:#0ea5a4;color:white;border:none;padding:8px 12px;border-radius:6px;cursor:pointer;font-weight:600;font-size:12px'>Analyser</button>
+                    </div>
+                </div>
+            </div>
+            """
+            st.markdown(match_html, unsafe_allow_html=True)
+            
+            if st.button('Analyser ce match →', key=f'quick_analyze_{index}'):
+                st.session_state['home_comp_choice'] = comp
+                st.session_state['away_comp_choice'] = comp
+                st.session_state['home_team_choice'] = home
+                st.session_state['away_team_choice'] = away
+                st.session_state['trigger_analyze'] = True
+                st.rerun()
+        except Exception as e:
+            api_log(f"Today match display error: {e}")
+            continue
+    
+    st.markdown("</div>", unsafe_allow_html=True)
+
+# ===== WORLD COVERAGE PREDICTIONS =====
+if live_pred_cards:
+    st.markdown("<div class='glass-card'>", unsafe_allow_html=True)
+    st.markdown("<div class='analysis-header'><div><div class='title' style='color:#f59e0b'>🧠 PRÉDICTIONS IA - MATCHS EN DIRECT</div><div class='subtitle'>Analyse par fusion Poisson + Live Stats + Momentum + IA</div></div></div>", unsafe_allow_html=True)
+    
+    for card in live_pred_cards[:6]:
+        try:
+            m = card.get('match', {})
+            a = card.get('analysis', {})
+            
+            home = m.get('home_name') or 'Domicile'
+            away = m.get('away_name') or 'Extérieur'
+            comp = m.get('competition') or 'Compétition'
+            formatted_time = format_match_time(m)
+            conf = a.get('confidence', 0)
+            
+            pred_1x2 = a.get('oneXtwo', {'home': 33, 'draw': 34, 'away': 33})
+            btts = a.get('btts_prob', 45)
+            over = a.get('thresholds', {}).get(2.5, 50)
+            total_goals = a.get('total_goals_expected', 2.5)
+            
+            pred_color = '#10b981' if conf >= 70 else '#f59e0b' if conf >= 50 else '#ef4444'
+            
+            pred_html = f"""
+            <div class='prediction-card' style='background:linear-gradient(135deg, {pred_color}15, {pred_color}08);border:1px solid {pred_color}40;padding:14px;border-radius:10px;margin-bottom:12px'>
+                <div style='display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:10px'>
+                    <div style='flex:1'>
+                        <div style='font-size:14px;font-weight:700;margin-bottom:4px'>{home} vs {away}</div>
+                        <div style='font-size:12px;color:#64748b'>{comp} · {formatted_time}</div>
+                    </div>
+                    <div style='text-align:right;background:{pred_color}20;padding:8px 12px;border-radius:6px;border-left:3px solid {pred_color}'>
+                        <div style='font-size:18px;font-weight:800'>{conf}%</div>
+                        <div style='font-size:10px;color:#64748b'>Confiance IA</div>
+                    </div>
+                </div>
+                <div style='display:grid;grid-template-columns:repeat(4, 1fr);gap:8px'>
+                    <div style='background:rgba(15,23,42,0.05);padding:8px;border-radius:6px;text-align:center'>
+                        <div style='font-size:12px;font-weight:600'>{pred_1x2["home"]:.0f}%</div>
+                        <div style='font-size:10px;color:#64748b'>1</div>
+                    </div>
+                    <div style='background:rgba(15,23,42,0.05);padding:8px;border-radius:6px;text-align:center'>
+                        <div style='font-size:12px;font-weight:600'>{pred_1x2["draw"]:.0f}%</div>
+                        <div style='font-size:10px;color:#64748b'>X</div>
+                    </div>
+                    <div style='background:rgba(15,23,42,0.05);padding:8px;border-radius:6px;text-align:center'>
+                        <div style='font-size:12px;font-weight:600'>{pred_1x2["away"]:.0f}%</div>
+                        <div style='font-size:10px;color:#64748b'>2</div>
+                    </div>
+                    <div style='background:rgba(15,23,42,0.05);padding:8px;border-radius:6px;text-align:center'>
+                        <div style='font-size:12px;font-weight:600'>{over:.0f}%</div>
+                        <div style='font-size:10px;color:#64748b'>O2.5</div>
+                    </div>
+                </div>
+                <div style='margin-top:10px;padding-top:10px;border-top:1px solid {pred_color}20;font-size:11px;color:#64748b'>
+                    🎯 BTTS: {btts:.0f}% | Total buts prévus: {total_goals:.1f}
+                </div>
+            </div>
+            """
+            st.markdown(pred_html, unsafe_allow_html=True)
+        except Exception as e:
+            api_log(f"Prediction card error: {e}")
+            continue
+    
+    st.markdown("</div>", unsafe_allow_html=True)
+
+# Add divider
+st.markdown("---")
+
+# ===== ANALYSIS FORM SECTION =====
+# Detailed analysis header removed per user request
+
+# Initialize session state for form inputs
+if "home_comp_choice" not in st.session_state:
+    st.session_state["home_comp_choice"] = comp_display_list[0] if comp_display_list else ""
+if "away_comp_choice" not in st.session_state:
+    st.session_state["away_comp_choice"] = comp_display_list[1] if len(comp_display_list) > 1 else st.session_state.get("home_comp_choice", "")
+
+# Formulaire d'analyse
+with st.container():
+    col_home, col_vs, col_away = st.columns([4, 1, 4], gap="large")
+
+    # Live matches condensed: removed within the analysis form per user request.
+
+    # Popular matches section removed per user request.
 
     top_cards = build_top_predictions(matches_today)
     if top_cards:
@@ -2257,58 +3829,7 @@ if matches_today:
                 </div>
             </div>''', unsafe_allow_html=True)
         st.markdown("</div>", unsafe_allow_html=True)
-    # --- LIVE MATCHES SECTION (appears before predictions) ---
-    live_matches = []
-    try:
-        # try SportMonks live first
-        lm = get_live_fixtures_sm(limit=8)
-        if lm:
-            live_matches = lm
-    except Exception:
-        live_matches = []
-
-    # fallback to football-data.org live matches
-    if not live_matches:
-        try:
-            data_live = safe_get_json(f"{FD_BASE}/matches", {"status": "LIVE"})
-            if isinstance(data_live, dict):
-                raw_live = data_live.get('matches', [])
-                live_matches = raw_live[:8]
-        except Exception:
-            live_matches = []
-
-    if live_matches:
-        st.markdown("<div class='glass-card'>", unsafe_allow_html=True)
-        st.markdown("<div class='analysis-header'><div><div class='title' style='color:#ef4444'>🔴 LIVE MATCHES</div><div class='subtitle'>Suivez les rencontres en direct et leurs événements clés.</div></div></div>", unsafe_allow_html=True)
-        for i, lm in enumerate(live_matches):
-            # normalize fields for sportmonks vs football-data
-            try:
-                if isinstance(lm, dict) and lm.get('score') is None and lm.get('time') is None and lm.get('fixture_id'):
-                    # sportmonks structure
-                    home_name = lm.get('localTeam', {}).get('data', {}).get('name') if lm.get('localTeam') else lm.get('localteam', {}).get('name')
-                    away_name = lm.get('visitorTeam', {}).get('data', {}).get('name') if lm.get('visitorTeam') else lm.get('visitorteam', {}).get('name')
-                    status = lm.get('status') or 'LIVE'
-                    minute = lm.get('time', {}).get('minute') if lm.get('time') else ''
-                    score_home = lm.get('scores', {}).get('localteam_score') if lm.get('scores') else lm.get('score', {}).get('fullTime', {}).get('home')
-                    score_away = lm.get('scores', {}).get('visitorteam_score') if lm.get('scores') else lm.get('score', {}).get('fullTime', {}).get('away')
-                    comp = lm.get('league', {}).get('data', {}).get('name') if lm.get('league') else lm.get('competition', {}).get('name')
-                else:
-                    # football-data structure
-                    home_name = lm.get('homeTeam', {}).get('name') or lm.get('home_name')
-                    away_name = lm.get('awayTeam', {}).get('name') or lm.get('away_name')
-                    status = lm.get('status') or 'LIVE'
-                    minute = lm.get('minute') or ''
-                    score_home = lm.get('score', {}).get('fullTime', {}).get('home')
-                    score_away = lm.get('score', {}).get('fullTime', {}).get('away')
-                    comp = lm.get('competition', {}).get('name') or lm.get('competition_name')
-            except Exception:
-                continue
-
-            badge = '<span class="card-badge pill-red">LIVE</span>'
-            st.markdown(f"<div class='match-card' style='border-left:4px solid #ef4444'><div style='display:flex;justify-content:space-between;align-items:center'><div><strong>{home_name}</strong> vs <strong>{away_name}</strong><br><span style='font-size:12px;color:#64748b'>{comp} · {status} {minute}</span></div><div style='text-align:right'>{badge}<br><div style='font-size:20px;font-weight:800'>{score_home or 0}-{score_away or 0}</div></div></div></div>", unsafe_allow_html=True)
-        st.markdown("</div>", unsafe_allow_html=True)
-else:
-    st.info("Aucun match du jour trouvé ou l'API ne renvoie pas de données aujourd'hui.")
+    # Live matches omitted here per user request.
 
 if not comp_display_list:
     st.error("Impossible de récupérer la liste des compétitions depuis l'API. Vérifiez votre clé et connexion.")
@@ -2326,7 +3847,7 @@ with st.container():
     col_home, col_vs, col_away = st.columns([4, 1, 4], gap="large")
 
     with col_home:
-        home_choice = st.selectbox("Compétition équipe domicile", comp_display_list, index=comp_display_list.index(st.session_state["home_comp_choice"]) if st.session_state["home_comp_choice"] in comp_display_list else 0, key="home_comp_choice")
+        home_choice = st.selectbox("Compétition équipe domicile", comp_display_list, key="home_comp_choice")
         home_comp = comp_map.get(home_choice, {})
         home_comp_id = home_comp.get("id") or home_comp.get("code")
         home_comp_flag = country_code_to_emoji(home_comp.get("area_code") or "")
@@ -2344,7 +3865,13 @@ with st.container():
         st.markdown(f"<div class='team-header'><div><div class='team-title'>ÉQUIPE DOMICILE</div><div class='team-subtitle'>Compétition indépendante</div></div><span class='badge-pill'>🏆 {home_comp.get('name') or default_placeholder}</span></div>", unsafe_allow_html=True)
         st.write(f"**Pays / zone :** {home_comp.get('area') or 'Monde'} {home_comp_flag}")
         if home_team_names:
-            home_team = st.selectbox("⚽ Équipe domicile", home_team_names, index=home_team_names.index(st.session_state.get("home_team_choice")) if st.session_state.get("home_team_choice") in home_team_names else 0, key="home_team_choice")
+            # ensure session state value exists in new list, otherwise reset to first
+            try:
+                if st.session_state.get("home_team_choice") not in home_team_names:
+                    st.session_state["home_team_choice"] = home_team_names[0]
+            except Exception:
+                st.session_state["home_team_choice"] = home_team_names[0]
+            home_team = st.selectbox("⚽ Équipe domicile", home_team_names, index=home_team_names.index(st.session_state.get("home_team_choice")), key="home_team_choice")
         else:
             home_team = st.text_input("⚽ Équipe domicile (ex: PSG)", key="home_team_choice")
         if home_team and home_team in home_team_crest_map:
@@ -2361,7 +3888,7 @@ with st.container():
         st.markdown("<div style='display:flex;align-items:center;justify-content:center;height:100%'><div class='vs-badge'>VS</div></div>", unsafe_allow_html=True)
 
     with col_away:
-        away_choice = st.selectbox("Compétition équipe extérieure", comp_display_list, index=comp_display_list.index(st.session_state["away_comp_choice"]) if st.session_state["away_comp_choice"] in comp_display_list else (1 if len(comp_display_list) > 1 else 0), key="away_comp_choice")
+        away_choice = st.selectbox("Compétition équipe extérieure", comp_display_list, key="away_comp_choice")
         away_comp = comp_map.get(away_choice, {})
         away_comp_id = away_comp.get("id") or away_comp.get("code")
         away_comp_flag = country_code_to_emoji(away_comp.get("area_code") or "")
@@ -2379,7 +3906,13 @@ with st.container():
         st.markdown(f"<div class='team-header'><div><div class='team-title'>ÉQUIPE EXTÉRIEURE</div><div class='team-subtitle'>Compétition indépendante</div></div><span class='badge-pill'>🏆 {away_comp.get('name') or default_placeholder}</span></div>", unsafe_allow_html=True)
         st.write(f"**Pays / zone :** {away_comp.get('area') or 'Monde'} {away_comp_flag}")
         if away_team_names:
-            away_team = st.selectbox("⚽ Équipe extérieure", away_team_names, index=away_team_names.index(st.session_state.get("away_team_choice")) if st.session_state.get("away_team_choice") in away_team_names else 0, key="away_team_choice")
+            # ensure session state value exists in new list, otherwise reset to first
+            try:
+                if st.session_state.get("away_team_choice") not in away_team_names:
+                    st.session_state["away_team_choice"] = away_team_names[0]
+            except Exception:
+                st.session_state["away_team_choice"] = away_team_names[0]
+            away_team = st.selectbox("⚽ Équipe extérieure", away_team_names, index=away_team_names.index(st.session_state.get("away_team_choice")), key="away_team_choice")
         else:
             away_team = st.text_input("⚽ Équipe extérieure (ex: Real Madrid)", key="away_team_choice")
         if away_team and away_team in away_team_crest_map:
@@ -2402,10 +3935,19 @@ with st.container():
 # Premium toggle (keeps legacy behavior intact)
 premium_mode = st.checkbox("Activer l'analyse Premium (Geomancie + Fusion)", value=False, key="premium_mode")
 
+run_now = False
 if st.button("🔍 ANALYSER LE MATCH"):
+    run_now = True
+# support quick analyze trigger from match cards
+if st.session_state.get('trigger_analyze'):
+    run_now = True
+    try:
+        st.session_state['trigger_analyze'] = False
+    except Exception:
+        pass
 
+if run_now:
     if home_team and away_team:
-
         with st.spinner("Analyse en cours..."):
             home_id = home_team_id_map.get(home_team)
             away_id = away_team_id_map.get(away_team)
@@ -2485,6 +4027,37 @@ if st.button("🔍 ANALYSER LE MATCH"):
                     fusion_res = fuse_predictions(stat_for_fuse, geom_res or {}, weight_geomancy=0.15)
                 except Exception:
                     fusion_res = None
+
+            # Attempt to locate today's fixture for these teams to fetch lineups / live events
+            fixture_id = None
+            try:
+                today = datetime.utcnow().date().isoformat()
+                candidates = get_fixtures_sm(date_from=today, date_to=today, limit=200) or []
+                lh = display_home.lower()
+                la = display_away.lower()
+                for f in candidates:
+                    try:
+                        fh = (f.get('home_team_name') or f.get('home_name') or _safe_get(f.get('raw') or {}, 'localTeam', 'data', default={}).get('name') or '').lower()
+                        fa = (f.get('away_team_name') or f.get('away_name') or _safe_get(f.get('raw') or {}, 'visitorTeam', 'data', default={}).get('name') or '').lower()
+                        if (lh and la) and (lh in fh or fh in lh) and (la in fa or fa in la):
+                            fixture_id = f.get('id')
+                            break
+                    except Exception:
+                        continue
+            except Exception:
+                fixture_id = None
+
+            lineup_info = None
+            halftime_info = None
+            if fixture_id:
+                try:
+                    lineup_info = extract_lineups_from_fixture(fixture_id)
+                except Exception:
+                    lineup_info = None
+                try:
+                    halftime_info = analyze_halftime_from_fixture(fixture_id)
+                except Exception:
+                    halftime_info = None
 
             # Render three modern cards: Statistical (existing), Geomancy (premium), Fusion (premium)
             card_html = ""
@@ -2584,7 +4157,7 @@ if st.button("🔍 ANALYSER LE MATCH"):
             st.subheader("📌 Résumé & Décision Finale")
             st.write(f"**Score exact recommandé:** `{exact_score[0]}-{exact_score[1]}`")
             st.write(f"**Pronostic 1X2:** {prediction_1X2.upper()} ({oneXtwo[prediction_1X2]:.1f}%)")
-            st.write(f"**Over/Under 2.5:** {prediction_overunder} (Over: {thresholds[2.5]:.1f}%, Under: {100 - thresholds[2.5]:.1f}%)")
+            st.write(f"**Over/Under 2.5:** {prediction_overunder} (Over: {ou25.get('over'):.1f}%, Under: {ou25.get('under'):.1f}%)")
             st.write(f"**BTTS:** {prediction_btts} ({btts_prob:.1f}%)")
             st.write(f"**xG (est.) :** {xg_home:.2f} vs {xg_away:.2f} (proxy)")
 
@@ -2629,6 +4202,81 @@ if st.button("🔍 ANALYSER LE MATCH"):
                 else:
                     st.write("Stats détaillées non disponibles")
 
+            # Lineups / compositions si disponibles
+            if lineup_info:
+                try:
+                    st.subheader("👥 Compositions officielles")
+                    home_line = lineup_info.get('home') or {}
+                    away_line = lineup_info.get('away') or {}
+                    # heuristics: look for 'lineup' or 'starting' or 'players'
+                    def players_from_block(block):
+                        if not block:
+                            return []
+                        for k in ('lineup', 'starting', 'players', 'formation'):
+                            if isinstance(block.get(k), list):
+                                return [p.get('fullname') or p.get('name') or p.get('player_name') or p.get('common_name') for p in block.get(k)]
+                        # sometimes players list at top-level
+                        if isinstance(block.get('players'), list):
+                            return [p.get('name') for p in block.get('players')]
+                        # fallback: try to extract from nested 'data'
+                        if isinstance(block.get('data'), dict):
+                            d = block.get('data')
+                            if isinstance(d.get('lineup'), list):
+                                return [p.get('name') for p in d.get('lineup')]
+                        return []
+
+                    home_players = players_from_block(home_line)
+                    away_players = players_from_block(away_line)
+                    if home_players:
+                        st.markdown(f"**{display_home} - Tituaires :** {', '.join(home_players[:11])}")
+                    if away_players:
+                        st.markdown(f"**{display_away} - Tituaires :** {', '.join(away_players[:11])}")
+                    # try to detect rotations/absences
+                    try:
+                        home_squad = None
+                        away_squad = None
+                        # attempt to fetch squads via ids if available in raw fixture
+                        rawf = (lineup_info.get('home') or {}).get('data') or {}
+                        hid = rawf.get('team_id') or rawf.get('id') or None
+                        rawa = (lineup_info.get('away') or {}).get('data') or {}
+                        aid = rawa.get('team_id') or rawa.get('id') or None
+                        if hid:
+                            home_squad = get_team_squad(hid)
+                        if aid:
+                            away_squad = get_team_squad(aid)
+                        det_h = detect_rotations_and_absences(home_players, home_squad)
+                        det_a = detect_rotations_and_absences(away_players, away_squad)
+                        # show badges/warnings
+                        if det_h.get('is_rotated'):
+                            st.warning(f"Remaniement détecté pour {display_home} ({det_h.get('rotation_level')} rotation).")
+                        if det_h.get('missing_key_players'):
+                            st.info(f"Absences clés {display_home}: {', '.join(det_h.get('missing_key_players'))}")
+                        if det_a.get('is_rotated'):
+                            st.warning(f"Remaniement détecté pour {display_away} ({det_a.get('rotation_level')} rotation).")
+                        if det_a.get('missing_key_players'):
+                            st.info(f"Absences clés {display_away}: {', '.join(det_a.get('missing_key_players'))}")
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+
+            # Halftime analysis if available
+            if halftime_info:
+                try:
+                    st.subheader("🕒 Analyse 1ère / 2ème mi-temps")
+                    fh = halftime_info.get('first_half', {})
+                    sh = halftime_info.get('second_half', {})
+                    st.write(f"**1ère mi-temps** — Buts: {fh.get('goals',0)} · Tirs: {fh.get('shots',0)} · Corners: {fh.get('corners',0)}")
+                    st.write(f"**2ème mi-temps** — Buts: {sh.get('goals',0)} · Tirs: {sh.get('shots',0)} · Corners: {sh.get('corners',0)}")
+                    st.write(f"Fatigue proxy: {halftime_info.get('fatigue_proxy',0)}% (baisse d'intensité si positive)")
+                    # simple bar chart for intensity
+                    try:
+                        st.bar_chart({'1ère': [halftime_info.get('first_intensity',0)], '2ème': [halftime_info.get('second_intensity',0)]})
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+
             # Head-to-head
             if same_competition and h2h and h2h.get('count', 0) > 0:
                 st.subheader("⚔️ Rencontres directes")
@@ -2648,7 +4296,7 @@ if st.button("🔍 ANALYSER LE MATCH"):
             summary_lines.append(f"{display_home} ({home_comp.get('name')}) vs {display_away} ({away_comp.get('name')})")
             summary_lines.append(f"Score exact recommandé: {exact_score}")
             summary_lines.append(f"Pronostic 1X2: {prediction_1X2.upper()} ({oneXtwo[prediction_1X2]:.1f}%)")
-            summary_lines.append(f"Over/Under 2.5: {prediction_overunder} (Over {ou25.get('over'):.1f}% / Under {ou25.get('under'):.1f}%)")
+            summary_lines.append(f"Over/Under 2.5: {prediction_overunder} (Over {ou25.get('over'):.1f}%, Under {ou25.get('under'):.1f}%)")
             summary_lines.append(f"BTTS: {prediction_btts} ({btts_prob:.1f}%)")
 
             stats_left = []
@@ -2713,7 +4361,97 @@ if st.button("🔍 ANALYSER LE MATCH"):
                         st.info("L'export PDF n'est pas disponible ici. Installez 'reportlab' et 'Pillow' (pip install reportlab pillow).")
 
     else:
-        st.error("Veuillez remplir les deux équipes")
+        st.error("Veuillez re" \
+        "mplir les deux équipes")
+
+# Sidebar controls: popular teams weights and live refresh
+DEFAULT_POPULAR_TEAM_WEIGHTS = {
+    "real": 20,
+    "barcelona": 20,
+    "manchester": 18,
+    "juventus": 15,
+    "psg": 15,
+    "bayern": 17,
+    "liverpool": 18,
+    "arsenal": 16,
+    "chelsea": 16
+}
+
+DEFAULT_COMP_WEIGHTS = {
+    "champions": 18,
+    "premier": 14,
+    "laliga": 13,
+    "serie a": 12,
+    "bundesliga": 12,
+    "ligue 1": 11
+}
+
+# Sidebar parameters removed: use sensible defaults instead
+# Keep runtime defaults for auto-refresh variables defined earlier
+try:
+    POPULAR_TEAMS_WEIGHTS = DEFAULT_POPULAR_TEAM_WEIGHTS
+except Exception:
+    POPULAR_TEAMS_WEIGHTS = {}
+
+try:
+    COMP_WEIGHTS = DEFAULT_COMP_WEIGHTS
+except Exception:
+    COMP_WEIGHTS = {}
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def get_popular_matches_today(limit: int = 5):
+    """Return top `limit` fixtures for today ranked using editable weights."""
+    try:
+        today = datetime.utcnow().date().isoformat()
+        fixtures = get_fixtures_sm(date_from=today, date_to=today, limit=300) or []
+    except Exception:
+        fixtures = []
+
+    scored = []
+    for f in fixtures:
+        score = 0
+        hn = (f.get('home_team_name') or '').lower()
+        an = (f.get('away_team_name') or '').lower()
+        comp = (f.get('raw', {}).get('league', {}).get('data', {}).get('name') or f.get('competition') or '') or ''
+        comp_l = comp.lower()
+
+        # team weights
+        for team_key, w in (POPULAR_TEAMS_WEIGHTS or {}).items():
+            try:
+                if str(team_key).lower() in hn or str(team_key).lower() in an:
+                    score += int(w)
+            except Exception:
+                continue
+
+        # competition weights
+        for comp_key, w in (COMP_WEIGHTS or {}).items():
+            try:
+                if str(comp_key).lower() in comp_l:
+                    score += int(w)
+            except Exception:
+                continue
+
+        # scheduled time soon
+        dt = f.get('datetime') or f.get('starting_at')
+        try:
+            if dt:
+                d = datetime.fromisoformat(str(dt).replace('Z', '+00:00'))
+                diff = (d - datetime.utcnow()).total_seconds()
+                if 0 <= diff <= 86400:
+                    score += 5
+        except Exception:
+            pass
+
+        scored.append((score, f))
+
+    scored_sorted = sorted(scored, key=lambda x: x[0], reverse=True)
+    top = [s[1] for s in scored_sorted][:limit]
+    return top
+
+
+# Live matches removed as requested by user; live prediction UI omitted.
+
 
 # Footer (toujours affiché)
 st.markdown("""
